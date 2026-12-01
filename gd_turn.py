@@ -723,7 +723,7 @@ def run_turn(user_msg, category, model_text, history, *, store, finder=None, lib
 def startup_fields(version: str, commit: str = "") -> dict:
     """v4.20.9 (Chase t1727u): what this server process runs, read from the code (the one source): app version, git
     commit, the Grok model, the GD answer temperature, the reasoning effort (None = not set, xAI's default for the model),
-    the search kind (word-match only: the smart/meaning search was deleted in v4.20.13), the web gate, and the round limit
+    the search kind (word-match only: the smart/meaning search was deleted in v4.20.13), reasoning effort (medium on the main answer, v4.20.14), the web gate, and the round limit
     per turn."""
     import gd_llm
 

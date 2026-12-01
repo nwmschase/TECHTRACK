@@ -19,11 +19,12 @@ import re
 import threading
 
 # rv_techtrack reloads this file when the stamp is not the app version.
-MODULE_REVISION = "v4.20.13"
+MODULE_REVISION = "v4.20.14"
 
-# Guided Diagnostics ask turns: no token cap and no reasoning-effort setting (None = the provider's own defaults).
+# Guided Diagnostics ask turns: no token cap. The main GD answer uses medium reasoning (Chase 2026-12-01 t1789u).
+# Story and plate reads go through complete_chat and stay on the provider default (not set).
 GD_ASK_MAX_TOKENS = None
-GD_ASK_REASONING_EFFORT = None
+GD_ASK_REASONING_EFFORT = "medium"
 
 PROVIDER_XAI = "xai"
 PROVIDER_GROQ = "groq"
@@ -535,14 +536,15 @@ def parse_response(response) -> dict:
 
 
 # v4.20.7 (Chase 2026-11-28 t1713u): the Guided Diagnostics answer call runs at xAI's recommended temperature (0.7; xAI's
-# best-practices page says quality usually drops far from it). Reasoning effort is still the provider default (not set).
+# best-practices page says quality usually drops far from it). v4.20.14: reasoning effort is medium on this path only
+# (Chase 2026-12-01 t1789u). Story and plate reads use complete_chat and do not set it.
 GD_RESPOND_TEMPERATURE = 0.7
 
 
 def respond(input_items, tools, *, tool_choice=None, secret_fn=None, client_factory=None, model=None,
             temperature: float = GD_RESPOND_TEMPERATURE, cache_key: str | None = None) -> dict:
     """One Grok call on the xAI Responses API with our function tools + built-in web search. Returns parse_response().
-    No token cap and no reasoning-effort setting (the provider's defaults). xAI only: Groq has no built-in web search."""
+    Temperature 0.7 and reasoning_effort=medium (the main GD answer). No token cap. xAI only: Groq has no built-in web search."""
     global _last_usage
     key = _lookup("XAI_API_KEY", secret_fn)
     if not key:
@@ -559,10 +561,16 @@ def respond(input_items, tools, *, tool_choice=None, secret_fn=None, client_fact
               "include": list(RESPONSES_INCLUDE)}
     if tool_choice:
         kwargs["tool_choice"] = tool_choice
+    # Merge into one extra_body so reasoning_effort does not clobber prompt_cache_key (v4.20.10 / v4.20.14).
+    extra_body = {}
+    if GD_ASK_REASONING_EFFORT:
+        extra_body["reasoning_effort"] = GD_ASK_REASONING_EFFORT
     if cache_key:
         # v4.20.10: xAI prompt_cache_key (docs.x.ai prompt caching): same key = same server = the cached prefix is found.
         # A random per-job id, never a secret; sent through extra_body so older SDK versions accept it.
-        kwargs["extra_body"] = {"prompt_cache_key": str(cache_key)}
+        extra_body["prompt_cache_key"] = str(cache_key)
+    if extra_body:
+        kwargs["extra_body"] = extra_body
 
     def _call():
         return client.responses.create(**kwargs)

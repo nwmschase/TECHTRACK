@@ -1540,7 +1540,16 @@ def _import_one(
                 "keywords": keywords,
             },
         )
+    if pages and not needs:
+        # v4.20.14: tag procedure pages (sync / zero point / reset / program / pair / calibrate) into doc_fixes.tsv
+        # so a newly loaded manual is searchable the same way as the rest of the library (Chase t1785u).
+        try:
+            from pagefinder.page_topics import label_imported_document
+            label_imported_document(doc_id, key, pages)
+        except Exception:
+            pass
     if index_figures is None:
+
         _set_item(
             session,
             item["id"],

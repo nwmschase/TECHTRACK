@@ -29,7 +29,9 @@ doc; a misprint is a "DOC DEFECT: ..." note giving the correct value, the maker'
 Page fields (sheet = PDF sheet): page_note (shown with the page), page_models_drop, page_exclude (the sheet is never
 returned, e.g. a re-host site's ad insert or a marketing page; the reason is the value), page_marks_off (comma list of page
 marks that are wrong for that sheet, e.g. is_troubleshooting), page_topics ('; ' list of page-topic labels, e.g.
-'battery bank wiring: parallel batteries; DC busbars': shown to GD with the page and searched like page words)."""
+'battery bank wiring: parallel batteries; DC busbars': shown to GD with the page and searched like page words).
+
+Page procedure tags (v4.20.14) are split (reset, zero-point, programming, pairing, calibration, synchronizing motors) and are classified by pagefinder.page_topics; the old bundled Phase B tag "reset / calibration / programming procedure" is retired."""
 from __future__ import annotations
 
 import os

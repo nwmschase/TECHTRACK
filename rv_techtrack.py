@@ -1,5 +1,6 @@
 """
-RV TechTrack v4.20.13
+RV TechTrack v4.20.14
+- v4.20.14: Split the bundled reset/calibration/programming page tag into separate procedure tags, add a synchronizing-motors tag (with recal/resync so shop wording finds the page), retag confirmed sync and zero-point pages, clean the 315 bundled pages, label later-loaded manuals, and tag new manuals at load; the main GD answer uses medium reasoning (temperature 0.7 unchanged) (Chase 2026-12-01 t1785u / t1789u).
 - v4.20.13: Repair complete switches a diag-complete job to repair complete (one short line, no second access question); the web gate also opens on an empty library search narrowed to the unit (tagged turn-log line WEB_GATE_OPENED_EMPTY_NARROWED); the smart (meaning/embedding) search, fastembed, onnxruntime and the passage vector files are removed (word-match search only); a repair field Grok leaves out keeps its value (Chase 2026-11-28 t1741u).
 - v4.20.12: Second audit fixes (Chase 2026-11-28 t1741u). Opening a saved job brings back its own category and model and drops the previous job's help choice; Open also clears the per-tech double-send store, so a short reply kept from the job before it is never reused; a web document opened with open_web_document stays cited when Grok cites its address; TT_STARTUP prints again when the version or commit changes (hot reload after a push), once per change; a skipped public-fetch test now calls the fetch that is still in the code, with a guard so a skipped test cannot point at deleted code; unused fpdf2 removed from requirements.
 - v4.20.11: Audit fixes, no product change (Chase 2026-11-28 t1741u). Calls Grok still asks for on the last (tools off) round are not run, so a page Grok never saw is not counted as opened or cited; a crash in the app's picture-page lookup or in a library tool prints a GD_FALLBACK line and lands in the turn log; the app's own failed-turn line stays in the chat but is no longer sent to Grok as if Grok said it; the turn log is published after the reply-findings and cited-ledger steps so their fallbacks land in the same turn; the never-filled notes_next field is deleted; the state format now says what the code does (a left-out field keeps its value, except cited); stale comments and README fixed; an order-dependent test fixed.
@@ -231,7 +232,7 @@ _GDC_STALE_GUARD_ATTRS = (
 # A cached module is dropped when the stamp is missing or not this revision,
 # even if every older function name is still present. Equality, not sort order:
 # "v4.19.10" is not older than "v4.19.9" as text.
-_GDC_REQUIRED_REVISION = "v4.20.13"
+_GDC_REQUIRED_REVISION = "v4.20.14"
 # Import order. gd_llm and the photo helper have no app import at load time.
 # manual_figures is next because the coach and the figure bank import it while
 # they load. The coach is before the figure bank, which imports it.

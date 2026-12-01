@@ -212,9 +212,13 @@ class TestCacheKey(unittest.TestCase):
         return seen
 
     def test_respond_sends_prompt_cache_key_only_when_given(self):
-        self.assertEqual(self._respond(cache_key="abc")["extra_body"], {"prompt_cache_key": "abc"})
-        self.assertNotIn("extra_body", self._respond())
-        self.assertNotIn("extra_body", self._respond(cache_key=None))
+        # v4.20.14: extra_body also carries reasoning_effort=medium; the cache key is still only sent when given.
+        with_key = self._respond(cache_key="abc")["extra_body"]
+        self.assertEqual(with_key["prompt_cache_key"], "abc")
+        without = self._respond()
+        self.assertNotIn("prompt_cache_key", (without.get("extra_body") or {}))
+        none = self._respond(cache_key=None)
+        self.assertNotIn("prompt_cache_key", (none.get("extra_body") or {}))
 
 
 class TestCachedTokensLogged(unittest.TestCase):
