@@ -3,6 +3,7 @@
 Uses a temporary SQLite file and a fake R2 upload. Does not import rv_techtrack.
 """
 import io
+import os
 import tempfile
 import unittest
 import zipfile
@@ -59,8 +60,16 @@ class BulkCase(unittest.TestCase):
         self.uploads = []
         self.backup_calls = 0
         self.staging_puts = {}
+        self._tsv = Path(self.tmp.name) / "doc_fixes.tsv"
+        self._tsv.write_text("# test\n", encoding="utf-8")
+        self._old_tsv = os.environ.get("TT_DOC_FIXES")
+        os.environ["TT_DOC_FIXES"] = str(self._tsv)
 
     def tearDown(self):
+        if self._old_tsv is None:
+            os.environ.pop("TT_DOC_FIXES", None)
+        else:
+            os.environ["TT_DOC_FIXES"] = self._old_tsv
         self.session.close()
         self.engine.dispose()
         self.tmp.cleanup()

@@ -23,6 +23,12 @@ from pagefinder.page_topics import (
     classify,
     label_imported_document,
     unlabeled_active_docs,
+    unreviewed_pages,
+    contradicting_labels,
+    overbroad_labels,
+    release_gate_failures,
+    TAG_NONE,
+    TAG_TOC,
 )
 
 # Confirmed in the 2026-12-01 label audit (and test 9: L6 p.8 / p.21).
@@ -136,11 +142,13 @@ class TestClassifier(unittest.TestCase):
         text = "Troubleshooting\n1. Correct or otherwise repair the issue (see the table below).\n2. Repair or replace as necessary."
         self.assertNotIn(TAG_PAIR, classify(text))
 
-    def test_toc_is_not_tagged(self):
+    def test_toc_is_tagged_as_contents_not_as_a_procedure(self):
         text = "TABLE OF CONTENTS\nSynchronizing the Slide-Out Motors ........ 8\nZero Point Calibration ........ 9"
-        self.assertEqual(classify(text, is_toc=True), {})
+        tags = classify(text, is_toc=True)
+        self.assertIn(TAG_TOC, tags)
+        self.assertNotIn("synchronizing motors", " ".join(tags))
 
-    def test_lippert_toc_with_intro_is_not_tagged(self):
+    def test_lippert_toc_with_intro_is_not_a_procedure(self):
         text = (
             "System\nThe Ground Control LCD is a leveling system.\n"
             "TABLE OF CONTENTS\n"
@@ -148,7 +156,9 @@ class TestClassifier(unittest.TestCase):
             "Auto Level\x08 6\nHoming Jacks\x08 8\nZero Point Calibration\x08 9\n"
             "Troubleshooting\x08 9\nManual Override\x08 9\nTouchpad Error Codes\x08 12\n"
         )
-        self.assertEqual(classify(text), {})
+        tags = classify(text)
+        self.assertIn(TAG_TOC, tags)
+        self.assertNotIn("zero point calibration", " ".join(tags).lower())
 
 
 class TestSearchRanksProcedurePage(unittest.TestCase):
@@ -186,17 +196,17 @@ class TestIntakeHook(unittest.TestCase):
     def test_import_one_calls_the_labeler_after_insert(self):
         src = (ROOT / "library_bulk_import.py").read_text(encoding="utf-8")
         insert_at = src.index("INSERT INTO documents")
-        hook_at = src.index("label_imported_document(doc_id, key, pages)")
+        hook_at = src.index("label_imported_document(doc_id, key, pages")
         self.assertGreater(hook_at, insert_at)
 
-    def test_label_imported_document_writes_sync_tag_and_skips_empty(self):
+    def test_label_imported_document_writes_sync_tag_and_marks_empty_pages(self):
         with tempfile.TemporaryDirectory() as d:
             tsv = Path(d) / "doc_fixes.tsv"
             tsv.write_text(
                 "# test\n# Columns (TAB): app document id\tfile\tsheet\tfield\tvalue\tevidence\n",
                 encoding="utf-8",
             )
-            n = label_imported_document(
+            result = label_imported_document(
                 9001,
                 "folder/new-schwintek.pdf",
                 [
@@ -205,12 +215,16 @@ class TestIntakeHook(unittest.TestCase):
                 ],
                 tsv_path=str(tsv),
             )
-            self.assertEqual(n, 1)
+            self.assertEqual(result["wrote"], 2)
+            self.assertEqual(result["unreviewed"], 0)
             text = tsv.read_text(encoding="utf-8")
             self.assertIn(TAG_SYNC, text)
+            self.assertIn(TAG_NONE, text)
             self.assertIn("new-schwintek.pdf", text)
             self.assertIn("9001", text)
-            self.assertEqual(label_imported_document(9001, "folder/new-schwintek.pdf", [(2, "No procedure here.")], tsv_path=str(tsv)), 0)
+            again = label_imported_document(9001, "folder/new-schwintek.pdf", [(2, "No procedure here.")], tsv_path=str(tsv))
+            self.assertEqual(again["wrote"], 1)
+            self.assertEqual(again["unreviewed"], 0)
 
     def test_unlabeled_active_docs_flags_a_doc_with_no_topics_and_not_a_tagged_one(self):
         with tempfile.TemporaryDirectory() as d:
@@ -226,8 +240,11 @@ class TestIntakeHook(unittest.TestCase):
             con = sqlite3.connect(str(db))
             con.executescript(
                 "create table docs (doc_id text, app_id int, title text, brand text, n_pages int, file_path text, status text);"
+                "create table pages (doc_id text, pdf_sheet int);"
                 "insert into docs values ('L1','1','Tagged manual','Lippert',1,'keep.pdf','active');"
                 "insert into docs values ('L2','2','Bare manual','Lippert',1,'bare.pdf','active');"
+                "insert into pages values ('L1',1);"
+                "insert into pages values ('L2',1);"
             )
             con.commit()
             con.close()
@@ -235,6 +252,20 @@ class TestIntakeHook(unittest.TestCase):
             ids = {r["doc_id"] for r in rows}
             self.assertIn("L2", ids)
             self.assertNotIn("L1", ids)
+
+
+
+class TestReleaseGate(unittest.TestCase):
+    """Fails the release if any active searchable page is unreviewed or a label contradicts its text."""
+
+    @unittest.skipUnless((ROOT / "pagefinder/index/index.sqlite").exists(), "library index not on this box")
+    def test_live_library_has_no_unreviewed_pages_or_contradicting_labels(self):
+        db = str(ROOT / "pagefinder/index/index.sqlite")
+        gate = release_gate_failures(db)
+        self.assertEqual(gate["bundled"], [], "retired bundled tag returned")
+        self.assertEqual(gate["overbroad"], [], "overbroad procedure tags still in the TSV")
+        self.assertEqual(gate["unreviewed"], [], "active searchable pages still have no topics")
+        self.assertEqual(gate["contradicting"], [], "controlled tags contradict the page text")
 
 
 if __name__ == "__main__":

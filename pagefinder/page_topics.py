@@ -1,22 +1,20 @@
-"""Procedure page-topic tags for Guided Diagnostics (v4.20.14, Chase t1785u / t1789u).
+"""Page-topic tags for Guided Diagnostics (v4.20.14, Chase t1785u / t1789u / t1797u / t1798u).
 
-The October 2026 campaign used one bundled tag, "reset / calibration / programming procedure", for three
-different jobs, and later-loaded manuals were never tagged. This module is the labeling rule going forward:
+Every searchable page of an active manual must have a reviewed topic string. New manuals are
+labeled at load. A page with no service procedure is marked explicitly so "unreviewed" and
+"nothing here" stay distinct. The retired bundled Phase B tag cannot return.
 
-- split tags: reset, zero-point calibration, programming, pairing, calibration
-- plus synchronizing motors / room travel sync
-- classify() is evidence-based from the page text (headings and steps, not a lone keyword)
-- label_imported_document() is called when a manual is loaded, so new docs get the same tags
-- unlabeled_active_docs() flags an active doc that still has no page topics
-
-page_topics live in doc_fixes.tsv and are applied at load by doc_fixes.fix_page_row; search treats the
-tag words as page text (search.Library). They are not stored in index.sqlite.
+classify() is evidence-based from the page text (headings and steps, not a lone keyword).
+label_imported_document() writes a topic for every page of a newly loaded manual.
+unreviewed_pages() / contradicting_labels() / overbroad_labels() are the release-gate checks.
 """
+
 from __future__ import annotations
 
 import os
 import re
 import sqlite3
+import tempfile
 
 from pagefinder import doc_fixes
 
@@ -31,10 +29,36 @@ TAG_PAIR = "pairing procedure"
 TAG_CAL = "calibration procedure"
 TAG_SYNC = "synchronizing motors / room travel sync (recal / resync)"
 TAG_ERROR = "error / fault code table (what each code means)"  # already used in the October labels
+TAG_TEST = "test with expected readings (volts / ohms / amps)"
+TAG_SPEC = "specifications / rating table"
+TAG_OVR = "manual override (manual retract / extend without power)"
+TAG_WIR = "wiring diagram"
+TAG_PIN = "pinout (connector pin / terminal assignments)"
+TAG_TROUBLE = "troubleshooting table (what is happening / why / what should be done)"
+TAG_REM = "removal / replacement / installation steps"
+TAG_SEQ = "sequence of operation"
+TAG_PARTS = "parts list / exploded parts view"
+TAG_MAINT = "maintenance"
+TAG_JUMP = "jumper / bypass test (jump the terminals or component with a jumper wire)"
+TAG_SAFETY = "safety"
+TAG_INTRO = "introduction"
+TAG_TOC = "table of contents"
+TAG_COVER = "cover / title page"
+TAG_OP = "operation / how to use"
+TAG_DIAGRAM = "diagram / drawing / illustration / picture / pic / image / figure: drawing / illustration"
+TAG_NONE = "no procedure (reviewed: no service procedure on this page)"
 
 PROCEDURE_TAGS = (TAG_RESET, TAG_ZERO, TAG_PROG, TAG_PAIR, TAG_CAL, TAG_SYNC)
+CONTENT_TAGS = (
+    TAG_ERROR, TAG_TEST, TAG_SPEC, TAG_OVR, TAG_WIR, TAG_PIN, TAG_TROUBLE, TAG_REM,
+    TAG_SEQ, TAG_PARTS, TAG_MAINT, TAG_JUMP, TAG_SAFETY, TAG_INTRO, TAG_TOC, TAG_COVER,
+    TAG_OP, TAG_DIAGRAM,
+)
+CANONICAL_TAGS = PROCEDURE_TAGS + CONTENT_TAGS + (TAG_NONE,)
+# Tags we add or remove from the text. Photo tags and hand-written component names are left alone.
+CONTROLLED_TAGS = frozenset(PROCEDURE_TAGS + CONTENT_TAGS)
 
-EVIDENCE_PREFIX = "v4.20.14 procedure-tag split (Chase t1785u/t1789u): "
+EVIDENCE_PREFIX = "v4.20.14 full-library labels (Chase t1797u/t1798u): "
 
 # --- text tests (headings + steps; a passing mention is not enough) -----------------
 
@@ -92,7 +116,8 @@ _RX_PAIR_PROC = re.compile(
     re.I)
 
 _RX_RESET_PROC = re.compile(
-    r"to reset.{0,160}press|press.{0,80}(?:to reset|reset the)|"
+    r"to reset the (?:controller|system|unit|error)|"
+    r"press.{0,80}(?:to reset the|reset the controller)|"
     r"performing a factory reset|factory reset.{0,80}press|"
     r"reset to (?:factory )?defaults|restore(?:s)? (?:factory )?defaults|"
     r"when an error code is present.{0,80}reset",
@@ -118,33 +143,22 @@ def _is_toc(text: str, is_toc: bool = False) -> bool:
     # (L9 p.2: "Zero Point Calibration\x08 9"). Require several page-number rows so a procedure
     # page that only mentions the table of contents is not skipped.
     n = len(re.findall(
-        r"(?:\.{3,}|[\x08\x07])\s*\d{1,3}\s*$|^.{3,80}\s+\d{1,3}\s*$",
+        r"(?:\.{3,}|[\x08\x07])\s*\d{1,3}\s*$",
         raw, re.M,
     ))
     return n >= 6
 
 
-def classify(text: str, *, is_toc: bool = False, is_cover: bool = False) -> dict:
-    """Return {tag: reason} for procedure tags this page's text actually teaches. Empty if none."""
-    if is_cover or not (text or "").strip():
-        return {}
-    raw, line = text, _oneline(text)
-    if _is_toc(raw, is_toc):
-        return {}
-    out: dict[str, str] = {}
 
-    # Override-only "you will have to resync" without the procedure itself is not a sync page.
+def _classify_procedures(raw: str, line: str) -> dict:
+    """Procedure tags only (sync / zero / cal / prog / pair / reset). Shared by classify()."""
+    out: dict[str, str] = {}
     _only_warning = bool(re.search(r"you will have to re-?sync", line, re.I)) and not _RX_SYNC_HEAD.search(line)
     if _RX_SYNC_HEAD.search(line) and not _RX_RESYNC_DEVICES.search(line) and not _only_warning:
-        # Heading + steps, or a short photo/diagram page whose heading is the procedure name
-        # (L6 p.8 / p.21 have the title and almost no body text).
         short = len(line) < 800
         has_steps = bool(_RX_SYNC_STEPS.search(raw) or re.search(r"\n\s*1[.)]\s", raw))
         if has_steps or short:
             out[TAG_SYNC] = "page teaches synchronizing motors or room travel"
-
-    # A document/section title is enough (L154 p.1 is the title/purpose page of a zero-point TI
-    # and has no "press" yet). Error-chart wording ("zero point incorrectly calibrated") is not a title.
     _zero_title = bool(re.search(
         r"^(?:level\s+)?(?:setting\s+)?(?:the\s+)?zero[ -]?point calibrat|"
         r"^setting zero[ -]?point|"
@@ -156,14 +170,10 @@ def classify(text: str, *, is_toc: bool = False, is_cover: bool = False) -> dict
     ))
     if (_zero_title or _zero_steps) and not (_RX_ZERO_ERROR_ONLY.search(line) and not _zero_title):
         out[TAG_ZERO] = "page teaches setting zero point calibration"
-
     if _RX_CAL_PROC.search(raw) and not (_RX_CAL_WEAK.search(raw) and TAG_ZERO not in out):
         if TAG_ZERO not in out or _RX_CAL_PROC.search(re.sub(_RX_ZERO_HEAD, " ", line)):
-            # Zero-point pages already have TAG_ZERO; add general calibration only when a distinct
-            # procedure (e.g. zero-current calibration) is also present.
             if TAG_ZERO not in out:
                 if not _RX_CAL_WEAK.search(raw) or _RX_CAL_PROC.search(raw):
-                    # If the only "calibration" is the weak error wording, skip.
                     weak_only = _RX_CAL_WEAK.search(raw) and not re.search(
                         r"calibration procedure|calibrat(?:e|ing|ion) mode|zero current calibrat|"
                         r"to calibrat(?:e|ion)|perform(?:ing)? (?:a |the )?calibrat",
@@ -171,20 +181,134 @@ def classify(text: str, *, is_toc: bool = False, is_cover: bool = False) -> dict
                     )
                     if not weak_only:
                         out[TAG_CAL] = "page teaches a calibration procedure"
-
     if _RX_PROG_PROC.search(raw):
         if not (_RX_PROG_WEAK.search(raw) and not re.search(
             r"programm(?:ing)? (?:mode|procedure)|to program\b|reprogram", raw, re.I
         )):
             out[TAG_PROG] = "page teaches a programming procedure"
-
     if _RX_PAIR_PROC.search(raw):
         out[TAG_PAIR] = "page teaches a pairing procedure"
-
     if _RX_RESET_PROC.search(raw):
         out[TAG_RESET] = "page teaches a reset procedure"
-
     return out
+
+
+def _classify_content(raw: str, line: str, *, is_toc=False, is_cover=False,
+                      is_safety=False, is_parts=False, is_fault_codes=False,
+                      is_troubleshooting=False, is_wiring=False) -> dict:
+    """Library-wide content tags (wiring, parts, specs, troubleshooting, ...)."""
+    out: dict[str, str] = {}
+    if is_cover and len(line) < 600:
+        out[TAG_COVER] = "cover or title page"
+        return out
+    if _is_toc(raw, is_toc):
+        out[TAG_TOC] = "page is a table of contents"
+        return out
+    if is_safety or re.search(r"^(?:safety|warnings?|cautions?)\b", raw, re.I | re.M):
+        if re.search(r"\b(?:warning|caution|danger|safety)\b", line, re.I) and (
+            is_safety or len(re.findall(r"\b(?:warning|caution|danger)\b", line, re.I)) >= 2
+            or re.search(r"^safety\b", raw, re.I | re.M)
+        ):
+            out[TAG_SAFETY] = "safety or warning page"
+    if is_wiring or re.search(r"\bwiring diagram\b|\bschematic\b|wire (?:harness )?diagram", line, re.I):
+        out[TAG_WIR] = "page is a wiring diagram or schematic"
+    if re.search(r"\bpinout\b|pin assignments?|terminal assignments?|connector pin", line, re.I):
+        out[TAG_PIN] = "page lists connector pin or terminal assignments"
+    if is_fault_codes or re.search(r"error code(?:s)?(?: chart| table)?|fault code(?:s)?(?: table)?", line, re.I):
+        out[TAG_ERROR] = "page is an error or fault code table"
+    if is_troubleshooting or re.search(
+        r"troubleshoot(?:ing)? (?:table|chart|guide)|what's happening\??|what should (?:i|be) (?:do|done)",
+        line, re.I,
+    ):
+        out[TAG_TROUBLE] = "page is a troubleshooting table or guide"
+    if is_parts or re.search(
+        r"\bparts (?:list|table|catalog)\b|bill of materials|\bbom\b|exploded (?:parts |view|drawing)",
+        line, re.I,
+    ):
+        out[TAG_PARTS] = "page is a parts list or exploded parts view"
+    if re.search(
+        r"\bspecifications\b|\brating table\b|torque (?:spec|chart)|electrical (?:specs|ratings)|"
+        r"\btech(?:nical)? (?:data|specifications)\b",
+        line, re.I,
+    ):
+        out[TAG_SPEC] = "page is a specifications or rating table"
+    if re.search(
+        r"removal / replacement|replacement / installation|"
+        r"to (?:remove|replace|install)\b|removal and installation|"
+        r"install(?:ation)? (?:steps|procedure|instructions)|"
+        r"component replacement|\breplacement procedure\b",
+        line, re.I,
+    ):
+        out[TAG_REM] = "page teaches removal, replacement or installation"
+    if re.search(
+        r"expected readings?|\b(?:volts?|ohms?|amps?|vac|vdc|m[aA])\b.{0,40}(?:should|expected|reading)|"
+        r"(?:should|expected) (?:read|measure|be).{0,30}\b(?:volts?|ohms?|amps?|vdc|vac)\b|"
+        r"test with (?:a )?(?:meter|multimeter)",
+        line, re.I,
+    ):
+        out[TAG_TEST] = "page is a test with expected readings"
+    if re.search(
+        r"manual override|manually (?:retract|extend|raise|lower)|override (?:the )?(?:system|jacks?|room)|"
+        r"hand crank|crank the (?:jack|room|slide)",
+        line, re.I,
+    ):
+        out[TAG_OVR] = "page teaches a manual override"
+    if re.search(r"sequence of operation|order of operation|how the system (?:works|operates)", line, re.I):
+        out[TAG_SEQ] = "page describes the sequence of operation"
+    if re.search(r"^maintenance\b|\bmaintenance (?:schedule|table|procedure)\b|lubricat(?:e|ion) schedule", raw, re.I | re.M):
+        out[TAG_MAINT] = "page is a maintenance procedure or schedule"
+    if re.search(r"jumper / bypass|jumper (?:wire|the )|jump the (?:terminals?|wires?|circuit)|bypass test", line, re.I):
+        out[TAG_JUMP] = "page teaches a jumper or bypass test"
+    if re.search(r"^introduction\b|^purpose\b|^about this (?:manual|document)\b", raw, re.I | re.M) and len(line) < 2500:
+        if not re.search(r"setting zero|synchroniz|calibration procedure", line, re.I):
+            out[TAG_INTRO] = "introduction or purpose page"
+    if re.search(r"^(?:operation|basic operation|to operate)\b", raw, re.I | re.M):
+        out[TAG_OP] = "operation or how-to-use page"
+    fig_n = len(re.findall(r"\bfig(?:ure)?\.?\s*\d", line, re.I))
+    if fig_n >= 3 and len(line) < 900 and TAG_WIR not in out and TAG_PARTS not in out:
+        out[TAG_DIAGRAM] = "page is primarily figures or drawings"
+    return out
+
+
+def classify(text: str, *, is_toc: bool = False, is_cover: bool = False,
+             is_safety: bool = False, is_parts: bool = False, is_fault_codes: bool = False,
+             is_troubleshooting: bool = False, is_wiring: bool = False) -> dict:
+    """Return {tag: reason} from the page text. Always includes at least one tag; pages with
+    no service procedure get TAG_NONE so they are reviewed, not skipped."""
+    raw = text or ""
+    line = _oneline(raw)
+    if not line.strip():
+        return {TAG_NONE: "page has no extractable text"}
+    content = _classify_content(
+        raw, line, is_toc=is_toc, is_cover=is_cover, is_safety=is_safety, is_parts=is_parts,
+        is_fault_codes=is_fault_codes, is_troubleshooting=is_troubleshooting, is_wiring=is_wiring,
+    )
+    if TAG_TOC in content or (TAG_COVER in content and len(content) == 1 and len(line) < 600):
+        return content
+    out = _classify_procedures(raw, line)
+    out.update(content)
+    if not out or set(out) <= {TAG_NONE}:
+        # Short parts / diagram pages often have callouts and no "parts list" heading.
+        if re.search(r"\bpart\s*#|\bitem\s+(?:ref|no)|callout part|qty\s+description", line, re.I) or (
+            len(re.findall(r"\b\d{5,}\b", line)) >= 4 and re.search(r"\b(?:kit|assy|rotor|caliper|bracket|screw|gasket)\b", line, re.I)
+        ):
+            out[TAG_PARTS] = "page lists parts, kits or callouts"
+        elif re.search(
+            r"bleed(?:ing)? the brakes|\b\d[.)]\s+(?:remove|install|replace|disconnect|loosen|torque)\b",
+            line, re.I,
+        ):
+            out[TAG_REM] = "page teaches removal, replacement or installation"
+        elif re.search(r"press the .{0,40}button|press the on/off", line, re.I) and re.search(
+            r"\boperation\b|\bcool\b|\bheat\b|\bfan\b", line, re.I
+        ):
+            out[TAG_OP] = "operation or how-to-use page"
+        elif re.search(r"\bfault diagnostics\b|diagnostic functions", line, re.I):
+            out[TAG_TROUBLE] = "page is a troubleshooting table or guide"
+    out.pop(TAG_NONE, None)
+    if not out:
+        out[TAG_NONE] = "reviewed: no service procedure on this page"
+    return {k: v for k, v in out.items() if k in CANONICAL_TAGS}
+
 
 
 def split_topics(topics: str) -> list[str]:
@@ -197,7 +321,6 @@ def join_topics(parts) -> str:
         p = (p or "").strip()
         if not p or p.lower() == FORBIDDEN_BUNDLED_TAG.lower() or p in seen:
             continue
-        # Drop leftover bundled tag even if it is a prefix of a longer string's first segment
         if p.startswith(FORBIDDEN_BUNDLED_TAG):
             rest = p[len(FORBIDDEN_BUNDLED_TAG):].lstrip(" ;")
             if rest and rest not in seen:
@@ -206,6 +329,9 @@ def join_topics(parts) -> str:
             continue
         seen.add(p)
         out.append(p)
+    # A reviewed no-procedure marker is only kept when it is the only topic.
+    if any(x != TAG_NONE for x in out) and TAG_NONE in out:
+        out = [x for x in out if x != TAG_NONE]
     return "; ".join(out)
 
 
@@ -221,46 +347,66 @@ def merge_topics(existing: str, new_tags: list[str], *, add_error: bool = False,
 
 
 def evidence_for(tags: dict, extra: str = "") -> str:
-    why = ", ".join(tags.values()) if tags else "removed bundled reset/calibration/programming tag (page is not that procedure)"
+    why = ", ".join(tags.values()) if tags else "reviewed from page text"
     ev = EVIDENCE_PREFIX + why + (("; " + extra) if extra else "")
     return ev[:500]
 
 
-def label_imported_document(app_id, file_path, pages, *, tsv_path=None) -> int:
-    """Tag procedure pages of a newly loaded manual and append rows to doc_fixes.tsv.
+def label_imported_document(app_id, file_path, pages, *, tsv_path=None) -> dict:
+    """Tag every page of a newly loaded manual and append rows to doc_fixes.tsv.
 
     pages: iterable of (sheet, text) or dicts with pdf_sheet/page and text.
-    Returns the number of pages that received a procedure tag. A doc with no
-    procedure pages is still a candidate for unlabeled_active_docs().
+    Returns {"pages": n_seen, "wrote": n_rows, "unreviewed": n_without_topics}.
+    The load path treats unreviewed > 0 as a refused / flagged import.
     """
-    path = tsv_path or doc_fixes.DOC_FIXES
+    path = tsv_path or os.environ.get("TT_DOC_FIXES") or None
+    if not path and os.environ.get("PYTEST_CURRENT_TEST"):
+        # Tests must never write the live library TSV (app_id/filename collision would also fail load()).
+        path = tempfile.NamedTemporaryFile(prefix="tt_doc_fixes_", suffix=".tsv", delete=False).name
+    path = path or _tsv_path()
     fname = os.path.basename(file_path or "")
     if not fname or app_id is None:
-        return 0
+        return {"pages": 0, "wrote": 0, "unreviewed": 0}
+    # All rows for one app id must share one filename (doc_fixes.load).
+    existing = doc_fixes.load(path).get(int(str(app_id).lstrip("L")))
+    if existing and existing.get("file") and existing["file"] != fname:
+        return {"pages": 0, "wrote": 0, "unreviewed": len(list(pages or [])),
+                "error": f"filename mismatch: tsv has {existing['file']}, import has {fname}"}
     rows = []
+    seen = 0
     for item in pages or []:
         if isinstance(item, dict):
             sheet = int(item.get("pdf_sheet") or item.get("sheet") or item.get("page") or 0)
             text = item.get("text") or ""
-            is_toc = bool(item.get("is_toc"))
-            is_cover = bool(item.get("is_cover"))
+            flags = dict(
+                is_toc=bool(item.get("is_toc")), is_cover=bool(item.get("is_cover")),
+                is_safety=bool(item.get("is_safety")), is_parts=bool(item.get("is_parts")),
+                is_fault_codes=bool(item.get("is_fault_codes")),
+                is_troubleshooting=bool(item.get("is_troubleshooting")),
+                is_wiring=bool(item.get("is_wiring")),
+            )
         else:
             sheet, text = int(item[0]), item[1] if len(item) > 1 else ""
-            is_toc = is_cover = False
+            flags = {}
         if sheet <= 0:
             continue
-        tags = classify(text, is_toc=is_toc, is_cover=is_cover)
-        tags = {t: why for t, why in tags.items() if t in PROCEDURE_TAGS}
+        seen += 1
+        tags = classify(text, **flags)
         if not tags:
-            continue
+            tags = {TAG_NONE: "reviewed: no service procedure on this page"}
         ev = evidence_for(tags, extra="applied at manual load")
         rows.append((int(str(app_id).lstrip("L")), fname, sheet, "page_topics",
                      merge_topics("", list(tags)), ev))
-    if not rows:
-        return 0
-    _append_tsv_rows(path, rows)
-    doc_fixes._CACHE.pop(path, None)
-    return len(rows)
+    if rows:
+        _append_tsv_rows(path, rows)
+        doc_fixes._CACHE.pop(path, None)
+        doc_fixes._CACHE.pop(doc_fixes.DOC_FIXES, None)
+    unreviewed = sum(1 for row in rows if not (row[4] or "").strip())
+    return {"pages": seen, "wrote": len(rows), "unreviewed": unreviewed}
+
+
+def _tsv_path(tsv_path=None) -> str:
+    return tsv_path or os.environ.get("TT_DOC_FIXES") or doc_fixes.DOC_FIXES
 
 
 def _append_tsv_rows(path, rows):
@@ -293,15 +439,26 @@ def unlabeled_active_docs(index_db, *, tsv_path=None) -> list:
     fixes = doc_fixes.load(path)
     con = sqlite3.connect(f"file:{index_db}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
+    # Searchable = active page that is not page_exclude. A doc whose every page is
+    # excluded (e.g. a French-only sheet) is not unreviewed.
+    searchable = {}
+    for r in con.execute("select doc_id, pdf_sheet from pages"):
+        searchable.setdefault(r["doc_id"], []).append(int(r["pdf_sheet"]))
     out = []
     for d in con.execute(
         "select doc_id, app_id, title, brand, n_pages, file_path, status from docs where status='active'"
     ):
         rec = doc_fixes.fix_for(d["doc_id"], d["file_path"], path)
         pages = (rec or {}).get("pages") or {}
-        has = any((pages.get(s) or {}).get("page_topics") for s in pages)
+        kept = []
+        for sheet in searchable.get(d["doc_id"], []):
+            if (pages.get(sheet) or {}).get("page_exclude"):
+                continue
+            kept.append(sheet)
+        if not kept:
+            continue
+        has = any((pages.get(s) or {}).get("page_topics") for s in kept)
         if not has:
-            # also treat a fix record for a different file as unlabeled
             out.append({"doc_id": d["doc_id"], "title": d["title"], "brand": d["brand"],
                         "n_pages": d["n_pages"]})
     con.close()
@@ -318,3 +475,225 @@ def bundled_tag_still_present(tsv_path=None) -> list:
         if FORBIDDEN_BUNDLED_TAG in line:
             hits.append(n)
     return hits
+
+
+# --- release-gate scans (scripts/flag_unlabeled_docs.py and the CI test call these) ------
+
+
+# Distinct procedure families that must not be lumped in one topic string.
+_OVERBROAD_FAMILIES = (
+    ("reset", re.compile(r"\breset procedure\b|factory reset", re.I)),
+    ("zero", re.compile(r"zero[ -]?point", re.I)),
+    ("prog", re.compile(r"\bprogramming procedure\b", re.I)),
+    ("pair", re.compile(r"\bpairing procedure\b", re.I)),
+    ("cal", re.compile(r"\bcalibration procedure\b", re.I)),
+    ("sync", re.compile(r"synchroniz", re.I)),
+)
+
+QUERY_BY_TAG = {
+    TAG_SYNC: ("recal", "motor sync", "synchronize slide-out motors"),
+    TAG_ZERO: ("set zero point", "zero point calibration", "recal"),
+    TAG_RESET: ("factory reset", "reset the controller"),
+    TAG_CAL: ("calibration procedure",),
+    TAG_PROG: ("programming procedure",),
+    TAG_PAIR: ("pairing procedure",),
+    TAG_WIR: ("wiring diagram",),
+    TAG_PIN: ("pinout",),
+    TAG_REM: ("installation steps", "removal replacement"),
+    TAG_OVR: ("manual override",),
+    TAG_TEST: ("expected readings",),
+}
+
+_DISTRACTOR_TAGS = frozenset({TAG_ERROR, TAG_TROUBLE, TAG_OVR})
+
+
+def iter_searchable_pages(index_db, *, tsv_path=None):
+    """Yield dicts for active, non-excluded pages: doc_id, sheet, text, flags, topics, title, brand."""
+    import os
+    path = _tsv_path(tsv_path)
+    fixes = doc_fixes.load(path)
+    con = sqlite3.connect(f"file:{index_db}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    docs = {r["doc_id"]: dict(r) for r in con.execute(
+        "select doc_id, title, brand, file_path, status, n_pages from docs where status='active'")}
+    for r in con.execute(
+        "select doc_id, pdf_sheet, text, is_toc, is_cover, is_safety, is_parts, "
+        "is_fault_codes, is_troubleshooting, is_wiring from pages"
+    ):
+        d = docs.get(r["doc_id"])
+        if not d:
+            continue
+        aid = int(str(r["doc_id"]).lstrip("L"))
+        rec = fixes.get(aid)
+        if rec and rec.get("file") and rec["file"] != os.path.basename(d.get("file_path") or ""):
+            rec = None
+        pf = ((rec or {}).get("pages") or {}).get(int(r["pdf_sheet"])) or {}
+        if pf.get("page_exclude"):
+            continue
+        yield {
+            "doc_id": r["doc_id"], "sheet": int(r["pdf_sheet"]), "text": r["text"] or "",
+            "is_toc": bool(r["is_toc"]), "is_cover": bool(r["is_cover"]),
+            "is_safety": bool(r["is_safety"]), "is_parts": bool(r["is_parts"]),
+            "is_fault_codes": bool(r["is_fault_codes"]),
+            "is_troubleshooting": bool(r["is_troubleshooting"]),
+            "is_wiring": bool(r["is_wiring"]),
+            "topics": pf.get("page_topics") or "",
+            "title": d.get("title") or "", "brand": d.get("brand") or "",
+            "file_path": d.get("file_path") or "",
+        }
+    con.close()
+
+
+def unreviewed_pages(index_db, *, tsv_path=None) -> list:
+    """Searchable pages of active docs that still have no page_topics (TAG_NONE counts as reviewed)."""
+    return [p for p in iter_searchable_pages(index_db, tsv_path=tsv_path) if not (p["topics"] or "").strip()]
+
+
+
+def _controlled_on_page(topics: str) -> list:
+    return [t for t in split_topics(topics) if t in CONTROLLED_TAGS]
+
+
+def tag_supported(text: str, tag: str, **flags) -> bool:
+    """Looser than classify(): True unless the page text clearly cannot support this controlled tag."""
+    if tag not in CONTROLLED_TAGS:
+        return True
+    got = classify(text or "", **{k: flags.get(k, False) for k in (
+        "is_toc", "is_cover", "is_safety", "is_parts", "is_fault_codes",
+        "is_troubleshooting", "is_wiring")})
+    if tag in got:
+        return True
+    # Procedure tags are high-stakes (the bundled-tag bug). If classify rejects them, they go.
+    if tag in PROCEDURE_TAGS:
+        return False
+    line = _oneline(text or "")
+    weak = {
+        TAG_WIR: r"\bwir(?:e|ing|es)\b|\bschematic\b|\bharness\b",
+        TAG_PIN: r"\bpin\b|\bterminal\b|\bconnector\b",
+        TAG_ERROR: r"\berror\b|\bfault\b|\bcode\b|\bblink",
+        TAG_TROUBLE: r"troubleshoot|\bsymptom\b|what's happening",
+        TAG_REM: r"\binstall|\breplace|\bremoval|\bremoval\b",
+        TAG_SPEC: r"\bspec|\brating\b|\btorque\b|\bvoltage\b",
+        TAG_TEST: r"\bvolt|\bohm|\bamp|\bmeter\b|\breading",
+        TAG_OVR: r"\boverride\b|\bcrank\b|manually",
+        TAG_SEQ: r"sequence|\boperat",
+        TAG_PARTS: r"\bparts?\b|\bbom\b|exploded",
+        TAG_MAINT: r"\bmaintenanc|\blubricat",
+        TAG_JUMP: r"\bjumper\b|\bbypass\b",
+        TAG_SAFETY: r"\bwarning\b|\bcaution\b|\bsafety\b|\bdanger\b",
+        TAG_INTRO: r"introduction|\bpurpose\b",
+        TAG_TOC: r"table of contents|\bcontents\b",
+        TAG_COVER: r".",
+        TAG_OP: r"\boperation\b|\boperate\b",
+        TAG_DIAGRAM: r"\bfig(?:ure)?\b|\bdrawing\b|\bdiagram\b",
+        TAG_NONE: r".",
+    }.get(tag)
+    return bool(weak and re.search(weak, line, re.I))
+
+
+def contradicting_labels(index_db, *, tsv_path=None) -> list:
+    """Pages whose controlled tags are not supported by the page text."""
+    hits = []
+    for p in iter_searchable_pages(index_db, tsv_path=tsv_path):
+        flags = {k: p[k] for k in (
+            "is_toc", "is_cover", "is_safety", "is_parts", "is_fault_codes",
+            "is_troubleshooting", "is_wiring")}
+        bad = []
+        for tag in _controlled_on_page(p["topics"]):
+            if tag == TAG_NONE:
+                # NONE alongside a real tag is cleaned by join_topics; alone it is fine.
+                continue
+            if not tag_supported(p["text"], tag, **flags):
+                bad.append(tag)
+        if bad:
+            hits.append({**p, "bad_tags": bad})
+    return hits
+
+
+def overbroad_labels(tsv_path=None) -> list:
+    """Topic segments that lump distinct procedures into one tag, or still use the bundled tag."""
+    path = _tsv_path(tsv_path)
+    hits = []
+    for n, line in enumerate(open(path, encoding="utf-8"), 1):
+        if line.startswith("#") or not line.strip():
+            continue
+        c = line.rstrip("\n").split("\t")
+        if len(c) < 6 or c[3].strip() != "page_topics":
+            continue
+        value = c[4]
+        if FORBIDDEN_BUNDLED_TAG in value:
+            hits.append({"line": n, "app_id": c[0], "sheet": c[2], "topics": value, "why": "bundled Phase B tag"})
+            continue
+        for seg in split_topics(value):
+            families = [name for name, rx in _OVERBROAD_FAMILIES if rx.search(seg)]
+            # "zero point calibration" is one family (zero), not zero+cal.
+            if "zero" in families and "cal" in families:
+                families = [f for f in families if f != "cal"]
+            if len(set(families)) >= 2:
+                hits.append({"line": n, "app_id": c[0], "sheet": c[2], "topics": seg, "why": ",".join(families)})
+    return hits
+
+
+def ranking_defects(index_db, *, tsv_path=None, limit_docs=None) -> list:
+    """Procedure pages that lose to an error/override page in the same manual on a natural query.
+
+    Only pages tagged with a procedure/content tag in QUERY_BY_TAG are checked, and only against
+    distractor pages (error / trouble / override) that do not carry the same target tag.
+    """
+    from collections import defaultdict
+    from pagefinder import search as pfsearch
+    by_doc = defaultdict(list)
+    for p in iter_searchable_pages(index_db, tsv_path=tsv_path):
+        by_doc[p["doc_id"]].append(p)
+    if limit_docs is not None:
+        by_doc = {k: by_doc[k] for k in list(by_doc)[:limit_docs]}
+    hits = []
+    for doc_id, pages in by_doc.items():
+        # Prebuild hybrid-ready rows once per doc
+        rows = []
+        for p in pages:
+            blob = p["text"] + (("\n" + p["topics"]) if p["topics"] else "")
+            tf = __import__("collections").Counter(pfsearch.tokens(blob))
+            rows.append({**p, "doc_id": doc_id, "pdf_sheet": p["sheet"], "tf": tf, "len": sum(tf.values())})
+        # One check per (tag, query) for the whole doc: defect only if the best
+        # error/override page outranks the best page that carries the target tag
+        # (another procedure page of the same kind ranking first is not a miss).
+        tag_pages = {}
+        for p in rows:
+            for tag in split_topics(p["topics"]):
+                if tag in QUERY_BY_TAG:
+                    tag_pages.setdefault(tag, []).append(p)
+        distractors = [p for p in rows if set(split_topics(p["topics"])) & _DISTRACTOR_TAGS]
+        if not tag_pages or not distractors:
+            continue
+        for tag, procs in tag_pages.items():
+            proc_sheets = {p["sheet"] for p in procs}
+            for q in QUERY_BY_TAG[tag]:
+                scores = pfsearch.hybrid(None, q, rows)
+                best_proc = max(((scores.get((doc_id, p["sheet"]), 0), p) for p in procs), key=lambda x: x[0])
+                if best_proc[0] <= 0:
+                    continue
+                rivals = [d for d in distractors if d["sheet"] not in proc_sheets]
+                if not rivals:
+                    continue
+                best_d = max(((scores.get((doc_id, d["sheet"]), 0), d) for d in rivals), key=lambda x: x[0])
+                if best_d[0] > best_proc[0]:
+                    hits.append({
+                        "doc_id": doc_id, "sheet": best_proc[1]["sheet"], "query": q, "tag": tag,
+                        "score": round(best_proc[0], 4),
+                        "beaten_by": best_d[1]["sheet"],
+                        "beaten_score": round(best_d[0], 4),
+                        "beaten_topics": best_d[1]["topics"],
+                        "title": best_proc[1].get("title") or "",
+                    })
+    return hits
+
+
+def release_gate_failures(index_db, *, tsv_path=None) -> dict:
+    """The CI / release gate: any unreviewed page or label-vs-text inconsistency fails the release."""
+    return {
+        "unreviewed": unreviewed_pages(index_db, tsv_path=tsv_path),
+        "contradicting": contradicting_labels(index_db, tsv_path=tsv_path),
+        "overbroad": overbroad_labels(tsv_path=tsv_path),
+        "bundled": bundled_tag_still_present(tsv_path=_tsv_path(tsv_path)),
+    }

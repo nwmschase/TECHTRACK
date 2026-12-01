@@ -1540,27 +1540,34 @@ def _import_one(
                 "keywords": keywords,
             },
         )
+    label_err = ""
     if pages and not needs:
-        # v4.20.14: tag procedure pages (sync / zero point / reset / program / pair / calibrate) into doc_fixes.tsv
-        # so a newly loaded manual is searchable the same way as the rest of the library (Chase t1785u).
+        # v4.20.14 (Chase t1797u): every page gets a reviewed topic (TAG_NONE if there is no procedure).
+        # The import is flagged and not marked imported until labeling succeeds.
         try:
+            import os
             from pagefinder.page_topics import label_imported_document
-            label_imported_document(doc_id, key, pages)
-        except Exception:
-            pass
-    if index_figures is None:
+            _res = label_imported_document(doc_id, key, pages, tsv_path=os.environ.get("TT_DOC_FIXES") or None)
+            if _res.get("unreviewed") or _res.get("error"):
+                label_err = _res.get("error") or f"UNLABELED_PAGES: {_res['unreviewed']} page(s) have no topics"
+        except Exception as exc:
+            label_err = f"UNLABELED_PAGES: labeling failed ({type(exc).__name__})"
+    if index_figures is None or (label_err and not needs):
 
+        _status = "needs_ocr" if needs else ("failed" if label_err else "imported")
+        if label_err and not needs:
+            note = _clip(f"{note} | {label_err}", 250)
         _set_item(
             session,
             item["id"],
-            status="needs_ocr" if needs else "imported",
+            status=_status,
             sha256=sha,
             document_id=doc_id,
             byte_size=len(data),
             index_note=_clip(note, 250),
-            error="",
+            error=_clip(label_err, 400) if label_err and not needs else "",
         )
-        return "needs_ocr" if needs else "imported"
+        return _status
     try:
         return _figure_step(session, item, doc_id, data, title, needs, note, index_figures, sha)
     finally:
