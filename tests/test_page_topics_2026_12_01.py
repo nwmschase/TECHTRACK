@@ -28,6 +28,10 @@ from pagefinder.page_topics import (
     overbroad_labels,
     release_gate_failures,
     TAG_NONE,
+    TAG_ERROR, TAG_PARTS, TAG_REM, TAG_MAINT, TAG_DIAGRAM, TAG_OP, TAG_WIR,
+    looks_like_parts_list, looks_like_error_table, looks_like_warranty_checklist,
+    looks_like_install_procedure, looks_like_actionable_tip, looks_like_callout_diagram,
+    classify,
     TAG_TOC,
 )
 
@@ -266,6 +270,125 @@ class TestReleaseGate(unittest.TestCase):
         self.assertEqual(gate["overbroad"], [], "overbroad procedure tags still in the TSV")
         self.assertEqual(gate["unreviewed"], [], "active searchable pages still have no topics")
         self.assertEqual(gate["contradicting"], [], "controlled tags contradict the page text")
+        self.assertEqual(gate["boilerplate_tags"], [], "tags driven only by FCC/legal boilerplate")
+        self.assertEqual(gate["false_error_tags"], [], "error-code tag on a warranty form or settings table")
+        self.assertEqual(gate["none_on_tips"], [], "no-procedure mark on a short tip with a real fix")
+        self.assertEqual(gate["none_on_diagrams"], [], "no-procedure mark on a labeled diagram or callout")
+        self.assertEqual(gate["none_on_actions"], [], "no-procedure mark on a page that teaches a real service action")
+        self.assertEqual(gate["false_parts_tags"], [], "parts-list tag on a page that is not a parts list")
+
+
+class TestAccuracyResidualClasses(unittest.TestCase):
+    """The five residual wrong classes from the 50-page spot-check must not recur."""
+
+    FCC_ONLY = (
+        "GENERAL COMPLIANCE INFORMATION\nFCC Compliance Class B\n"
+        "NOTE: This equipment has been tested and found to comply with the limits for a Class B "
+        "digital device, pursuant to Part 15 of the FCC Rules. These limits are designed to provide "
+        "reasonable protection against harmful interference. This equipment generates radio frequency "
+        "energy, and if not installed and used in accordance with the instruction manual, may cause "
+        "harmful interference to radio communications."
+    )
+    FCC_PLUS_INSTALL = FCC_ONLY + (
+        "\nINSTALLATION INSTRUCTIONS\nInstalling the WF-8900MBA Series Main Board Assembly\n"
+        "Refer to Replacing the Converter Section (MBA) on page 8 for complete removal and installation instructions."
+    )
+    WARRANTY = (
+        "Invision Refrigerator checklist for warranty request "
+        "*Incomplete or inaccurate information will delay the warranty processing. "
+        "Photos and videos of the product issues are required when submitting a warranty request. "
+        "Seeing error codes Yes/No CODES DISPLAYED: _______ Refrigerator powers on, is temperature correct?"
+    )
+    TEMP_SETTINGS = (
+        "Functions Press and hold on \"Power\" button for 5s to activate the control panel. "
+        "1. Functions 1.1 Temp. Setting Fridge temp. control: Cooling-High: 2°C~4°C (35.6°F~39°F) "
+        "Cooling-Mid: 5°C~7°C Cooling-Low: 7°C~10°C Freezer temp. control: Freezing-High: -20°C~-16°C"
+    )
+    TIP = (
+        "Listen for noisy motors or squealing belts #9 Top 10 Actions Must Do's to Get the Most from Your Bus AC"
+    )
+    CALLOUT = (
+        "SCHWINTEK IN-WALL SLIDE-OUT UPPER COLUMN ASSEMBLY "
+        "Gear Rack Motor Shoe V-Roller Gibs Spur Gear Upper Bearing Block Coupler Torque Shaft Column 1 2"
+    )
+    FALSE_PARTS = (
+        "See kit 10234 and screw 55678 on the bracket 99001. The gasket 44556 sits under the cover. "
+        "Call the shop at 800-555-1212 if the rotor will not spin."
+    )
+    REAL_PARTS = (
+        "APPENDIX C – Spare Parts (all models)\n"
+        "Item  Ref.  Part no.  Component\n"
+        "1  NYA  Flue Duct Assembly\n"
+        "4  77000-90100  Exhaust Pressure Switch\n"
+        "5  77000-00208  Flue Fan Assembly\n"
+        "Callout Part # Description\n"
+    )
+    ERROR_TABLE = (
+        "Error Codes\nLCD Message  What's Happening?  What Should I Do?\n"
+        "Error 12  Low voltage  Check battery\nError 13  Sensor fault  Replace sensor\n"
+        "Error 14  Overcurrent  Inspect wiring"
+    )
+    DIRT = (
+        "When an error code is present, the controller needs to be reset. "
+        "Use compressed air or a dry brush to remove any dirt or debris from the rack."
+    )
+
+    def test_fcc_boilerplate_alone_is_not_installation(self):
+        self.assertFalse(looks_like_install_procedure(self.FCC_ONLY))
+        self.assertNotIn(TAG_REM, classify(self.FCC_ONLY))
+
+    def test_fcc_page_with_real_install_section_keeps_install_tag(self):
+        self.assertTrue(looks_like_install_procedure(self.FCC_PLUS_INSTALL))
+        self.assertIn(TAG_REM, classify(self.FCC_PLUS_INSTALL))
+
+    def test_warranty_checklist_is_not_an_error_table(self):
+        self.assertTrue(looks_like_warranty_checklist(self.WARRANTY))
+        self.assertFalse(looks_like_error_table(self.WARRANTY))
+        self.assertNotIn(TAG_ERROR, classify(self.WARRANTY))
+
+    def test_temperature_settings_are_operation_not_error_codes(self):
+        self.assertNotIn(TAG_ERROR, classify(self.TEMP_SETTINGS))
+        self.assertIn(TAG_OP, classify(self.TEMP_SETTINGS))
+
+    def test_short_noisy_motor_tip_is_maintenance_not_none(self):
+        self.assertTrue(looks_like_actionable_tip(self.TIP))
+        tags = classify(self.TIP)
+        self.assertIn(TAG_MAINT, tags)
+        self.assertNotIn(TAG_NONE, tags)
+
+    def test_column_callout_diagram_is_diagram_not_none(self):
+        self.assertTrue(looks_like_callout_diagram(self.CALLOUT))
+        tags = classify(self.CALLOUT)
+        self.assertIn(TAG_DIAGRAM, tags)
+        self.assertNotIn(TAG_NONE, tags)
+
+    def test_four_skus_and_the_word_screw_are_not_a_parts_list(self):
+        self.assertFalse(looks_like_parts_list(self.FALSE_PARTS))
+        self.assertNotIn(TAG_PARTS, classify(self.FALSE_PARTS))
+
+    def test_real_spare_parts_table_is_a_parts_list(self):
+        self.assertTrue(looks_like_parts_list(self.REAL_PARTS))
+        self.assertIn(TAG_PARTS, classify(self.REAL_PARTS))
+
+    def test_real_error_code_table_still_tagged(self):
+        self.assertTrue(looks_like_error_table(self.ERROR_TABLE))
+        self.assertIn(TAG_ERROR, classify(self.ERROR_TABLE))
+
+    def test_to_remove_any_dirt_is_not_an_install_procedure(self):
+        self.assertFalse(looks_like_install_procedure(self.DIRT))
+        self.assertNotIn(TAG_REM, classify(self.DIRT))
+
+
+    def test_tensioning_and_french_wiring_are_not_none(self):
+        tension = (
+            "PLUG & PLAY Slider Tensioning TENSIONING NUTS. It is not necessary to remove rails to adjust tension. "
+            "These tensioning nuts can be tightened. Tighten these nuts in small increments until you just begin to hear a change in the motor pitch."
+        )
+        wiring = "Diagramme de câblage Vue de côté DC + - + Batterie Positive (DC) Négative (DC) Fusible de batterie Terre Onduleur 700 W"
+        test = "Test the control by extending the jacks and releasing the park brake. The alarm should sound and the jacks should automatically retract."
+        self.assertNotIn(TAG_NONE, classify(tension))
+        self.assertIn(TAG_WIR, classify(wiring))
+        self.assertNotIn(TAG_NONE, classify(test))
 
 
 if __name__ == "__main__":

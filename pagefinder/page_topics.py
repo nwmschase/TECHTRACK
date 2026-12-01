@@ -150,6 +150,220 @@ def _is_toc(text: str, is_toc: bool = False) -> bool:
 
 
 
+
+# Residual accuracy classes (Chase t1797u 90% usable was not enough to ship).
+
+
+def _without_boilerplate(text: str) -> str:
+    """Strip FCC / agency-listing / 'if not installed and used' legal boilerplate."""
+    raw = text or ""
+    patterns = (
+        r"this (?:equipment|device) has been tested and found to comply.{0,240}?(?:fcc rules|harmful interference)",
+        r"pursuant to part\s*15 of the fcc rules",
+        r"this device complies with (?:part\s*15|fcc).{0,160}",
+        r"if not installed and used(?: in accordance with.{0,80})?",
+        r"fcc(?:\s+compliance)?(?:\s+class\s+[ab])?",
+        r"\b(?:ul|c-?ul|csa)[- ]?listed\b",
+        r"general compliance information|agency listings?",
+    )
+    out = raw
+    for pat in patterns:
+        out = re.sub(pat, " ", out, flags=re.I | re.S)
+    return out
+
+
+def looks_like_warranty_checklist(text: str) -> bool:
+    line = _oneline(text)
+    return bool(re.search(
+        r"checklist for warranty|warranty (?:request|claim|checklist|form)|"
+        r"incomplete or inaccurate information will delay|"
+        r"photos and videos of the product issues are required|"
+        r"seeing error codes|codes displayed\s*:|"
+        r"once completed.{0,40}e-?mail to",
+        line, re.I,
+    ))
+
+
+def looks_like_error_table(text: str) -> bool:
+    """A real error/fault/blink code table, not a form field or settings page."""
+    if looks_like_warranty_checklist(text):
+        return False
+    raw = text or ""
+    line = _oneline(raw)
+    if re.search(
+        r"temp(?:erature)?\.?\s*setting|(?:fridge|freezer) temp(?:erature)?(?:\s+control)?|"
+        r"cooling[- ]high|picture (?:setting|mode|menu)",
+        line, re.I,
+    ) and not re.search(r"\b(?:error|fault|blink) codes? (?:table|chart|list)\b", line, re.I):
+        return False
+    if re.search(r"^(?:error|fault|blink) codes?(?:\s+(?:table|chart|list))?\b", raw, re.I | re.M):
+        return True
+    if re.search(
+        r"\b(?:error|fault|blink) codes? (?:table|chart|list)\b|"
+        r"error / fault code table|"
+        r"lcd message.{0,60}what'?s happening",
+        line, re.I,
+    ):
+        return True
+    if len(re.findall(r"\b(?:E|F|Err(?:or)?|Fault)\s*-?\s*\d{1,3}\b", raw, re.I)) >= 3:
+        return True
+    if re.search(r"\bblink(?:ing)? codes?\b", line, re.I) and re.search(r"\b(?:led|red|green|amber|times?)\b", line, re.I):
+        return True
+    return False
+
+
+def looks_like_settings_or_temp_table(text: str) -> bool:
+    if looks_like_error_table(text):
+        return False
+    line = _oneline(text)
+    return bool(re.search(
+        r"temp(?:erature)?\.?\s*setting|"
+        r"(?:fridge|freezer|cooling|freezing)[- ]?(?:temp(?:erature)?(?:\s+control)?|high|mid|low)|"
+        r"picture (?:setting|mode|menu)|"
+        r"(?:set-?point|setpoint) range",
+        line, re.I,
+    ))
+
+
+def looks_like_parts_list(text: str) -> bool:
+    """A real parts list / exploded view, not a passing part number or four SKUs in body text."""
+    raw = text or ""
+    line = _oneline(raw)
+    heading = bool(re.search(
+        r"\bparts (?:list|table|catalog)\b|bill of materials|\bbom\b|"
+        r"exploded (?:parts |view|drawing)|spare parts|replacement parts",
+        line, re.I,
+    ))
+    table = bool(re.search(
+        r"(?:item|item\s+no|ref(?:erence)?|callout).{0,50}(?:part\s*(?:#|no|number)|qty|description)|"
+        r"\bpart\s*#|\bitem\s+(?:ref|no)\b|callout part|qty\s+description|"
+        r"callout\s+part\s*#|part\s*#\s+description",
+        line, re.I,
+    ))
+    numbered = len(re.findall(r"\b[A-Z]?\d{5,}\b", raw)) >= 3
+    callouts = len(re.findall(r"(?m)^\s*[A-Z]\s+\d{4,}", raw)) >= 3
+    if heading and (table or numbered or callouts or re.search(r"\b(?:item|qty|description|callout|part\s*#)\b", line, re.I)):
+        return True
+    if table and (numbered or callouts):
+        return True
+    return False
+
+
+def looks_like_install_procedure(text: str) -> bool:
+    """Install/replace steps, ignoring FCC 'if not installed and used' boilerplate."""
+    raw = _without_boilerplate(text)
+    line = _oneline(raw)
+    if re.search(
+        r"removal / replacement|replacement / installation|"
+        r"to (?:remove|replace|install) (?:the|a|an|this|all|both)\b|"
+        r"(?:how|steps?) to (?:remove|replace|install)\b|"
+        r"removal and installation|"
+        r"install(?:ation)? (?:steps|procedure|instructions|method|guide)|"
+        r"component replacement|\breplacement procedure\b|"
+        r"bleed(?:ing)? the brakes|"
+        r"(?:step\s+)?\b\d[.):]\s+(?:remove|install|replace|disconnect|loosen|torque)\b|"
+        r"\b(?:re)?installing the\b|\breplacing the\b|\bremove and replace\b|"
+        r"\b(?:motor|gearbox|board|assembly|component|module|pump|valve|hose|jack|window|windshield|light|bracket|rail|filter) replacement\b",
+        line, re.I,
+    ):
+        return True
+    # Section titles: "Windshield Removal", "Jack Installation", "Light Replacement"
+    # Running headers like "Installation and Owner's Manual" appear on every page of many
+    # Lippert PDFs and must never count as an installation heading.
+    header = re.compile(
+        r"installation(?:\s+and|\s*&\s*)(?:operation|owner).{0,40}(?:guide|manual)",
+        re.I,
+    )
+    raw_no_header = header.sub(" ", raw)
+    line_no_header = header.sub(" ", line)
+    if re.search(
+        r"(?m)^.{0,80}\b(?:installation|replacement|removal|installing|replacing)\b",
+        raw_no_header, re.I,
+    ) and not re.search(r"to (?:pick or )?remove (?:ice|debris|dirt|food|residue)", line_no_header, re.I):
+        return True
+    return False
+
+
+
+def looks_like_service_action(text: str) -> str | None:
+    """A real service action that must not be left as TAG_NONE (including short or non-English pages).
+
+    Returns a tag key ('wir','pin','rem','maint','test','op') or None.
+    A document title that only mentions an 'Installation & Operation Guide' is not enough.
+    """
+    raw = text or ""
+    line = _oneline(raw)
+    if re.search(r"pre-?order check ?list|prior to finalizing your order|warranty (?:request|checklist|form)", line, re.I):
+        return None
+    if re.search(r"diagramme de c[aâ]blage|\bwiring diagram\b|esquema de cableado|\bschaltplan\b", line, re.I):
+        return "wir"
+    if re.search(r"\bpin\s*#\s*\d|\bpin(?:out)?\b.{0,20}harness|\d+\s*pin harness", line, re.I):
+        return "pin"
+    if re.search(
+        r"(?:step\s+)?\b\d[.):]\s+(?:identify|tighten|adjust|remove|install|replace|test|"
+        r"extend|retract|align|check|unscrew|seal|relieve|determine|add|connect|disconnect|"
+        r"place|apply|insert|tighten)",
+        raw, re.I,
+    ):
+        return "rem"
+    if re.search(
+        r"tighten (?:these|the|this) (?:nuts?|bolts?|screws?)|tensioning nuts|"
+        r"replacing the .{0,40}(?:motor|board|assembly|pump|roller|jack)|"
+        r"\binstallare\b|\brimozione\b|\bsostituzione\b",
+        line, re.I,
+    ):
+        return "rem"
+    if re.search(r"test the (?:control|system|unit|alarm|jacks?|board|output)", line, re.I):
+        return "test"
+    if re.search(
+        r"turns the (?:fan|unit|motor|system) (?:on|off)|"
+        r"wall control features|"
+        r"press (?:and hold )?the (?:knob|button)",
+        line, re.I,
+    ) and len(line) < 2000:
+        return "op"
+    return None
+
+
+def looks_like_actionable_tip(text: str) -> bool:
+    """A short tip or 'must do' note that actually tells the tech what to check or fix."""
+    raw = text or ""
+    line = _oneline(raw)
+    if len(line) > 2500:
+        return False
+    return bool(re.search(
+        r"listen for (?:noisy|squeal|rattle|leak|noise)|squealing belts?|"
+        r"check for (?:a )?(?:bad|leaks?|damage|wear|noisy)|"
+        r"top\s+\d+\s+(?:actions?|tips?|must)|"
+        r"must do'?s|"
+        r"if you (?:hear|notice|see|smell)\b.{0,40}(?:check|inspect|replace|tighten|adjust)",
+        line, re.I,
+    ))
+
+
+def looks_like_callout_diagram(text: str) -> bool:
+    """A labeled diagram / assembly callout page, often short OCR of part names around a figure."""
+    raw = text or ""
+    line = _oneline(raw)
+    if len(line) > 1800:
+        return False
+    parts_words = len(re.findall(
+        r"\b(?:gear|rack|motor|shoe|roller|gibs?|bearing|coupler|shaft|column|"
+        r"bracket|arm|rail|cover|clip|gasket|housing|assembly|block|torque)\b",
+        line, re.I,
+    ))
+    title_chunks = re.findall(r"\b[A-Z][a-z]+(?:[ -][A-Z][a-z]+)+\b", raw)
+    if looks_like_settings_or_temp_table(raw) or looks_like_warranty_checklist(raw) or looks_like_error_table(raw):
+        return False
+    if re.search(r"\b(?:assembly|callout|exploded)\b", line, re.I) and parts_words >= 4:
+        return True
+    if parts_words >= 6 and len(line) < 800:
+        return True
+    if re.search(r"\bfig(?:ure)?\.?\s*\d", line, re.I) and parts_words >= 3 and len(line) < 900:
+        return True
+    return False
+
+
 def _classify_procedures(raw: str, line: str) -> dict:
     """Procedure tags only (sync / zero / cal / prog / pair / reset). Shared by classify()."""
     out: dict[str, str] = {}
@@ -198,7 +412,7 @@ def _classify_content(raw: str, line: str, *, is_toc=False, is_cover=False,
                       is_troubleshooting=False, is_wiring=False) -> dict:
     """Library-wide content tags (wiring, parts, specs, troubleshooting, ...)."""
     out: dict[str, str] = {}
-    if is_cover and len(line) < 600:
+    if is_cover and len(line) < 600 and not looks_like_callout_diagram(raw) and not looks_like_actionable_tip(raw):
         out[TAG_COVER] = "cover or title page"
         return out
     if _is_toc(raw, is_toc):
@@ -214,17 +428,14 @@ def _classify_content(raw: str, line: str, *, is_toc=False, is_cover=False,
         out[TAG_WIR] = "page is a wiring diagram or schematic"
     if re.search(r"\bpinout\b|pin assignments?|terminal assignments?|connector pin", line, re.I):
         out[TAG_PIN] = "page lists connector pin or terminal assignments"
-    if is_fault_codes or re.search(r"error code(?:s)?(?: chart| table)?|fault code(?:s)?(?: table)?", line, re.I):
+    if looks_like_error_table(raw):
         out[TAG_ERROR] = "page is an error or fault code table"
     if is_troubleshooting or re.search(
         r"troubleshoot(?:ing)? (?:table|chart|guide)|what's happening\??|what should (?:i|be) (?:do|done)",
         line, re.I,
     ):
         out[TAG_TROUBLE] = "page is a troubleshooting table or guide"
-    if is_parts or re.search(
-        r"\bparts (?:list|table|catalog)\b|bill of materials|\bbom\b|exploded (?:parts |view|drawing)",
-        line, re.I,
-    ):
+    if looks_like_parts_list(raw):
         out[TAG_PARTS] = "page is a parts list or exploded parts view"
     if re.search(
         r"\bspecifications\b|\brating table\b|torque (?:spec|chart)|electrical (?:specs|ratings)|"
@@ -232,13 +443,7 @@ def _classify_content(raw: str, line: str, *, is_toc=False, is_cover=False,
         line, re.I,
     ):
         out[TAG_SPEC] = "page is a specifications or rating table"
-    if re.search(
-        r"removal / replacement|replacement / installation|"
-        r"to (?:remove|replace|install)\b|removal and installation|"
-        r"install(?:ation)? (?:steps|procedure|instructions)|"
-        r"component replacement|\breplacement procedure\b",
-        line, re.I,
-    ):
+    if looks_like_install_procedure(raw):
         out[TAG_REM] = "page teaches removal, replacement or installation"
     if re.search(
         r"expected readings?|\b(?:volts?|ohms?|amps?|vac|vdc|m[aA])\b.{0,40}(?:should|expected|reading)|"
@@ -267,6 +472,10 @@ def _classify_content(raw: str, line: str, *, is_toc=False, is_cover=False,
     fig_n = len(re.findall(r"\bfig(?:ure)?\.?\s*\d", line, re.I))
     if fig_n >= 3 and len(line) < 900 and TAG_WIR not in out and TAG_PARTS not in out:
         out[TAG_DIAGRAM] = "page is primarily figures or drawings"
+    if looks_like_actionable_tip(raw) and TAG_MAINT not in out and TAG_TROUBLE not in out:
+        out[TAG_MAINT] = "page is a short diagnostic or maintenance tip"
+    if looks_like_callout_diagram(raw) and TAG_WIR not in out and TAG_DIAGRAM not in out:
+        out[TAG_DIAGRAM] = "page is a labeled diagram or component callout"
     return out
 
 
@@ -288,25 +497,40 @@ def classify(text: str, *, is_toc: bool = False, is_cover: bool = False,
     out = _classify_procedures(raw, line)
     out.update(content)
     if not out or set(out) <= {TAG_NONE}:
-        # Short parts / diagram pages often have callouts and no "parts list" heading.
-        if re.search(r"\bpart\s*#|\bitem\s+(?:ref|no)|callout part|qty\s+description", line, re.I) or (
-            len(re.findall(r"\b\d{5,}\b", line)) >= 4 and re.search(r"\b(?:kit|assy|rotor|caliper|bracket|screw|gasket)\b", line, re.I)
-        ):
-            out[TAG_PARTS] = "page lists parts, kits or callouts"
-        elif re.search(
-            r"bleed(?:ing)? the brakes|\b\d[.)]\s+(?:remove|install|replace|disconnect|loosen|torque)\b",
-            line, re.I,
-        ):
+        # Tight fallbacks only. The pass-6 "four SKUs + screw/kit" parts rule over-tagged and is retired.
+        if looks_like_parts_list(raw):
+            out[TAG_PARTS] = "page is a parts list or exploded parts view"
+        elif looks_like_install_procedure(raw):
             out[TAG_REM] = "page teaches removal, replacement or installation"
         elif re.search(r"press the .{0,40}button|press the on/off", line, re.I) and re.search(
             r"\boperation\b|\bcool\b|\bheat\b|\bfan\b", line, re.I
         ):
             out[TAG_OP] = "operation or how-to-use page"
-        elif re.search(r"\bfault diagnostics\b|diagnostic functions", line, re.I):
+        elif re.search(r"\bfault diagnostics\b|diagnostic functions", line, re.I) and not looks_like_settings_or_temp_table(raw):
             out[TAG_TROUBLE] = "page is a troubleshooting table or guide"
+        elif looks_like_actionable_tip(raw):
+            out[TAG_MAINT] = "page is a short diagnostic or maintenance tip"
+        elif looks_like_callout_diagram(raw):
+            out[TAG_DIAGRAM] = "page is a labeled diagram or component callout"
+        elif looks_like_settings_or_temp_table(raw):
+            out[TAG_OP] = "operation or how-to-use page"
     out.pop(TAG_NONE, None)
     if not out:
-        out[TAG_NONE] = "reviewed: no service procedure on this page"
+        action = looks_like_service_action(raw)
+        if action == "wir":
+            out[TAG_WIR] = "page is a wiring diagram or schematic"
+        elif action == "pin":
+            out[TAG_PIN] = "page lists connector pin or terminal assignments"
+        elif action == "rem":
+            out[TAG_REM] = "page teaches removal, replacement or installation"
+        elif action == "maint":
+            out[TAG_MAINT] = "page is a short diagnostic or maintenance tip"
+        elif action == "test":
+            out[TAG_TEST] = "page is a test with expected readings"
+        elif action == "op":
+            out[TAG_OP] = "operation or how-to-use page"
+        else:
+            out[TAG_NONE] = "reviewed: no service procedure on this page"
     return {k: v for k, v in out.items() if k in CANONICAL_TAGS}
 
 
@@ -566,25 +790,29 @@ def tag_supported(text: str, tag: str, **flags) -> bool:
     # Procedure tags are high-stakes (the bundled-tag bug). If classify rejects them, they go.
     if tag in PROCEDURE_TAGS:
         return False
-    line = _oneline(text or "")
+    # Residual accuracy classes: do not keep these tags on boilerplate, forms, or weak word hits.
+    if tag == TAG_ERROR:
+        return looks_like_error_table(text or "")
+    if tag == TAG_PARTS:
+        return looks_like_parts_list(text or "")
+    if tag == TAG_REM:
+        return looks_like_install_procedure(text or "")
+    line = _oneline(_without_boilerplate(text or ""))
     weak = {
         TAG_WIR: r"\bwir(?:e|ing|es)\b|\bschematic\b|\bharness\b",
         TAG_PIN: r"\bpin\b|\bterminal\b|\bconnector\b",
-        TAG_ERROR: r"\berror\b|\bfault\b|\bcode\b|\bblink",
         TAG_TROUBLE: r"troubleshoot|\bsymptom\b|what's happening",
-        TAG_REM: r"\binstall|\breplace|\bremoval|\bremoval\b",
         TAG_SPEC: r"\bspec|\brating\b|\btorque\b|\bvoltage\b",
         TAG_TEST: r"\bvolt|\bohm|\bamp|\bmeter\b|\breading",
         TAG_OVR: r"\boverride\b|\bcrank\b|manually",
         TAG_SEQ: r"sequence|\boperat",
-        TAG_PARTS: r"\bparts?\b|\bbom\b|exploded",
         TAG_MAINT: r"\bmaintenanc|\blubricat",
         TAG_JUMP: r"\bjumper\b|\bbypass\b",
         TAG_SAFETY: r"\bwarning\b|\bcaution\b|\bsafety\b|\bdanger\b",
         TAG_INTRO: r"introduction|\bpurpose\b",
         TAG_TOC: r"table of contents|\bcontents\b",
         TAG_COVER: r".",
-        TAG_OP: r"\boperation\b|\boperate\b",
+        TAG_OP: r"\boperation\b|\boperate\b|\bon/off\b|\bcooling mode\b|press the",
         TAG_DIAGRAM: r"\bfig(?:ure)?\b|\bdrawing\b|\bdiagram\b",
         TAG_NONE: r".",
     }.get(tag)
@@ -689,11 +917,57 @@ def ranking_defects(index_db, *, tsv_path=None, limit_docs=None) -> list:
     return hits
 
 
+def accuracy_class_failures(index_db, *, tsv_path=None) -> dict:
+    """Residual wrong classes from the 50-page spot-check. Any hit fails the release."""
+    boilerplate, false_error, none_tips, none_diagrams, false_parts, none_actions = [], [], [], [], [], []
+    for p in iter_searchable_pages(index_db, tsv_path=tsv_path):
+        topics = split_topics(p["topics"])
+        text = p["text"] or ""
+        has_none = TAG_NONE in topics and not any(t in CONTROLLED_TAGS for t in topics)
+        if has_none and looks_like_actionable_tip(text):
+            none_tips.append(p)
+        if has_none and looks_like_callout_diagram(text):
+            none_diagrams.append(p)
+        if has_none and looks_like_service_action(text):
+            none_actions.append(p)
+        if TAG_ERROR in topics and (looks_like_warranty_checklist(text) or looks_like_settings_or_temp_table(text) or not looks_like_error_table(text)):
+            if TAG_ERROR in topics and not looks_like_error_table(text):
+                false_error.append(p)
+        if TAG_PARTS in topics and not looks_like_parts_list(text):
+            false_parts.append(p)
+        flags = {k: p[k] for k in (
+            "is_toc", "is_cover", "is_safety", "is_parts", "is_fault_codes",
+            "is_troubleshooting", "is_wiring")}
+        # Boilerplate-driven: a controlled tag that only survives on FCC/legal wording.
+        cleaned = _without_boilerplate(text)
+        if cleaned.strip() != (text or "").strip():
+            for tag in _controlled_on_page(p["topics"]):
+                if tag in (TAG_ERROR, TAG_PARTS):
+                    continue  # counted above
+                if tag_supported(text, tag, **flags) and not tag_supported(cleaned, tag, **flags):
+                    boilerplate.append({**p, "bad_tags": [tag]})
+                    break
+            # REM on an FCC page is the known case; also catch when full text wouldn't classify as REM
+            if TAG_REM in topics and not looks_like_install_procedure(text):
+                if not any(x.get("doc_id") == p["doc_id"] and x.get("sheet") == p["sheet"] for x in boilerplate):
+                    boilerplate.append({**p, "bad_tags": [TAG_REM]})
+    return {
+        "boilerplate_tags": boilerplate,
+        "false_error_tags": false_error,
+        "none_on_tips": none_tips,
+        "none_on_diagrams": none_diagrams,
+        "none_on_actions": none_actions,
+        "false_parts_tags": false_parts,
+    }
+
+
 def release_gate_failures(index_db, *, tsv_path=None) -> dict:
     """The CI / release gate: any unreviewed page or label-vs-text inconsistency fails the release."""
+    acc = accuracy_class_failures(index_db, tsv_path=tsv_path)
     return {
         "unreviewed": unreviewed_pages(index_db, tsv_path=tsv_path),
         "contradicting": contradicting_labels(index_db, tsv_path=tsv_path),
         "overbroad": overbroad_labels(tsv_path=tsv_path),
         "bundled": bundled_tag_still_present(tsv_path=_tsv_path(tsv_path)),
+        **acc,
     }
