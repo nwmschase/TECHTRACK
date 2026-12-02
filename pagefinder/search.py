@@ -33,9 +33,11 @@ _LOCK = threading.RLock()
 try:
     from pagefinder import terms as _terms
     from pagefinder import doc_fixes as _fixes
+    from pagefinder import maker_family as _family
 except ImportError:   # run as a script from inside pagefinder/
     import terms as _terms
     import doc_fixes as _fixes
+    import maker_family as _family
 STOP, TOKEN, stem = _terms.STOP, _terms.TOKEN, _terms.stem
 def tokens(text): return _terms.vocab().tokens(text)
 def query_terms(text, extra=()):
@@ -73,6 +75,9 @@ class Library:
             d['brand'] = d.get('brand') or ''
             d['unit_type'] = d.get('unit_type') or ''
             d['also_brands_l'] = {b.lower() for b in _fixes.split_list(d.get('also_brands'))}   # doc_fixes also_brand (Atwood = Dometic)
+            # v4.20.15 (Chase t1806u, test15): maker families from the reviewed list (Schwintek -> Lippert; a Lippert
+            # In-Wall manual -> Schwintek), worked out from the doc's own brand / title / product line at load.
+            d['also_brands_l'] |= _family.extra_brands(d)
             d['any_brand_p'] = [w for w in (mwords(x) for x in _fixes.split_list(d.get('any_brand'))) if w]   # doc_fixes any_brand scope
             d['not_for_p'] = [w for w in (mwords(x) for x in _fixes.split_list(d.get('not_for'))) if w]
             d['models_n'] = [nmodel(m) for m in json.loads(d['models'] or '[]') if len(nmodel(m)) >= 3]
@@ -213,14 +218,42 @@ REFERENCE_KIND = r'reference|general|\bforms?\b|bulletin|recall|\btsb\b'   # cat
 
 
 MW = re.compile(r'[a-z0-9]+(?:\.[0-9]+)?')
+# v4.20.15 (test15): a product name built from a particle and a word ("In-Wall", "Slide-Out", "Pull Out") is one name.
+# The particle is a stop word, so "in-wall" used to shrink to the single word "wall" and tie with every "Full Wall"
+# manual. The joined form ("inwall") is kept as an extra title / model word, the same way for titles and for what the
+# tech or Grok typed, hyphen or space.
+PARTICLES = frozenset({'in', 'on', 'out', 'off', 'up', 'down', 'over', 'under', 'through'})
+
+
+def compound_words(text):
+    """Joined particle names: hyphen pairs first ('slide-out', 'in-wall'), then a particle before a word ('in wall').
+    A particle joins one word only, so 'Slide-Out Troubleshooting' gives 'slideout', not also 'outtroubleshooting'."""
+    low = (text or '').lower()
+    toks = [(m.group(), m.start(), m.end()) for m in re.finditer(r'[a-z0-9]+', low)]
+    ok = lambda a, b: ((a in PARTICLES) != (b in PARTICLES) and (b if a in PARTICLES else a).isalpha()
+                      and len(b if a in PARTICLES else a) >= 3 and (b if a in PARTICLES else a) not in STOP)
+    used, out = set(), set()
+    for i in range(len(toks) - 1):
+        (a, _, ae), (b, bs, _) = toks[i], toks[i + 1]
+        if low[ae:bs] == '-' and ok(a, b):
+            out.add(a + b); used |= {i, i + 1}
+    for i in range(len(toks) - 1):
+        (a, _, ae), (b, bs, _) = toks[i], toks[i + 1]
+        if i in used or i + 1 in used or a not in PARTICLES or not low[ae:bs].strip(' ') == '' or not ok(a, b):
+            continue
+        out.add(a + b); used |= {i, i + 1}
+    return out
+
+
 def mwords(text):
-    """title / model-text words; plain words get the page-finder's normalisation (touchscreen = touch screen)"""
+    """title / model-text words; plain words get the page-finder's normalisation (touchscreen = touch screen), plus
+    particle compounds (in-wall = in wall -> 'inwall'; see compound_words)"""
     out = set()
     for w in MW.findall((text or '').lower()):
         w = w.replace('.', '')
         if w in STOP or len(w) < 2: continue
         out.update(t for t in (_terms.vocab().word(w) if w.isalpha() else [w]) if t not in STOP)
-    return out
+    return out | compound_words(text)
 def model_score(doc, qtokens, qwords):
     """(tag, title): tag = exact model tag 1000+len, else longest shared prefix (FCR10DCGTA-BG-PWH vs FCR10DCGTA = 10,
     vs FCR10 = 5), else 500+len when the model is printed in the manual's page text (e.g. L124 p.21 names SW6DE); title = how many of the tech's model words appear in the doc title (or a merged duplicate's title)."""

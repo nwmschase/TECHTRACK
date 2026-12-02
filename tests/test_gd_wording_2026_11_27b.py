@@ -52,13 +52,17 @@ class TestPrimerWording(unittest.TestCase):
 
 def _ns_publish():
     tree = ast.parse(SRC)
-    keep = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in ("_gd_publish_turn_log", "_gd_log_text", "_gd_secret_values"))
-            or (isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "GD_TURN_LOG_TEXT_CAP" for t in n.targets))]
+    # v4.20.15: the publisher's retry / spool / json helpers come along (GD_TURN_LOG_* settings, R2_LAST_PUT_ERROR)
+    keep = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and (n.name in ("_gd_publish_turn_log", "_gd_log_text", "_gd_secret_values", "_gd_jsonable")
+                                                                          or n.name.startswith("_gd_turn_log_")))
+            or (isinstance(n, ast.Assign) and any(getattr(t, "id", "").startswith("GD_TURN_LOG_") or getattr(t, "id", "") == "R2_LAST_PUT_ERROR" for t in n.targets))]
     puts = []
 
     class St:
         session_state = {"ask_chat_id": 7}
-    ns = {"json": json, "time": __import__("time"), "st": St,
+    import os, tempfile
+    os.environ["GD_TURN_LOG_SPOOL"] = os.path.join(tempfile.mkdtemp(), "spool.jsonl")
+    ns = {"json": json, "time": __import__("time"), "st": St, "os": os,
           "r2_put_bytes": lambda body, key, ct: puts.append((body, key, ct)) or True}
     exec(compile(ast.Module(body=keep, type_ignores=[]), "x", "exec"), ns)
     return ns["_gd_publish_turn_log"], puts

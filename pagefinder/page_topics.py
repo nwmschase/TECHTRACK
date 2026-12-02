@@ -47,18 +47,23 @@ TAG_COVER = "cover / title page"
 TAG_OP = "operation / how to use"
 TAG_DIAGRAM = "diagram / drawing / illustration / picture / pic / image / figure: drawing / illustration"
 TAG_NONE = "no procedure (reviewed: no service procedure on this page)"
+# v4.20.15 (Chase t1806u, test15): the wiring family, split so a tech's "wire colors" / "harness check" / "block
+# diagram" finds the page. Wording carries the shop search words (wiring, harness, connector, colors).
+TAG_COLOR = "wire color code (what each wire color is for)"
+TAG_HARNESS = "harness / connector inspection (check connections, pinched or damaged wires)"
+TAG_BLOCK = "block diagram / harness layout / wiring layout (how the parts connect)"
 
 PROCEDURE_TAGS = (TAG_RESET, TAG_ZERO, TAG_PROG, TAG_PAIR, TAG_CAL, TAG_SYNC)
 CONTENT_TAGS = (
     TAG_ERROR, TAG_TEST, TAG_SPEC, TAG_OVR, TAG_WIR, TAG_PIN, TAG_TROUBLE, TAG_REM,
     TAG_SEQ, TAG_PARTS, TAG_MAINT, TAG_JUMP, TAG_SAFETY, TAG_INTRO, TAG_TOC, TAG_COVER,
-    TAG_OP, TAG_DIAGRAM,
+    TAG_OP, TAG_DIAGRAM, TAG_COLOR, TAG_HARNESS, TAG_BLOCK,
 )
 CANONICAL_TAGS = PROCEDURE_TAGS + CONTENT_TAGS + (TAG_NONE,)
 # Tags we add or remove from the text. Photo tags and hand-written component names are left alone.
 CONTROLLED_TAGS = frozenset(PROCEDURE_TAGS + CONTENT_TAGS)
 
-EVIDENCE_PREFIX = "v4.20.14 full-library labels (Chase t1797u/t1798u): "
+EVIDENCE_PREFIX = "v4.20.15 full-library labels (Chase t1806u): "
 
 # --- text tests (headings + steps; a passing mention is not enough) -----------------
 
@@ -364,6 +369,184 @@ def looks_like_callout_diagram(text: str) -> bool:
     return False
 
 
+# --- v4.20.15 wiring family detectors (Chase t1806u, test15). Each reads the page text for the thing itself (a color
+# assigned to a function, a pin assigned to a signal, an instruction to inspect a harness for damage, a drawing whose
+# labels are harnesses and junctions); a word that only appears in passing is not enough.
+COL=r'(?:black|red|white|green|blue|brown|yellow|orange|purple|violet|gr[ae]y|pink|tan|bare|blk|wht|grn|blu|yel|org|brn)'
+_PAIR=re.compile(r'(?<![A-Za-z])('+COL+r')(?:\s*(?:/|w/|with)\s*'+COL+r'(?:\s+stripe)?)?\s*(?:wires?\s*|leads?\s*)?(?:[-–:=]|\(\s*[-+]?\s*\)|→)\s*(?=[A-Za-z+(0-9])', re.I)
+_LEDCTX=re.compile(r'(?:flash\w*|solid|blink\w*|steady|led|light|lamp|indicator|status)\W{0,3}$', re.I)
+_WIRECTX=re.compile(r'\bwir(?:e|es|ing)\b|\bharness|\bcable|\bleads?\b|\bawg\b|\b\d+\s*ga\b|\bgauge\b|\bconductor|\bterminal|\bpigtail', re.I)
+_COLHEAD=re.compile(r'colou?r[ -]?cod(?:e|ed|ing)|wire colou?rs?\b|colou?r of (?:the )?wires?|(?:wire|cable|lead)\s+colou?r|colou?r\s*/\s*function|colou?r\s+function', re.I)
+def color_pairs(t):
+    out=set()
+    for m in _PAIR.finditer(t):
+        if _LEDCTX.search(t[max(0,m.start()-14):m.start()]): continue
+        out.add(m.group(1).lower())
+    return out
+def looks_like_wire_color_code(text):
+    t=text or ''
+    if not _WIRECTX.search(t): return False
+    if re.search(r'crimp', t, re.I) and not _COLHEAD.search(t): return False
+    cols=set(x.lower() for x in re.findall(r'(?<![A-Za-z])'+COL+r'(?![A-Za-z])',t,re.I))
+    pairs=color_pairs(t)
+    if len(pairs)>=3: return True
+    if _COLHEAD.search(t) and len(cols)>=3: return True
+    return False
+_PINHEAD=re.compile(r'\bpin\s*(?:no\.?|#|number)\s*(?:/\s*)?(?:colou?r|function|signal|description|name|wire)|\bpin\s*out\b|\bpinout\b|pin assignments?|terminal assignments?|\bpin\s+function\b|\bterminal\s+(?:no\.?|#)\s*(?:colou?r|function|description)', re.I)
+_PINROW=re.compile(r'\b(?:pin|terminal|cavity|position)\s*(?:no\.?|#|n°)?\s*([0-9]{1,2}|[A-H])\b\s*[-–:=(]?\s*(?:'+COL+r'|\+?\s*12\s*v|ground|gnd|power|signal|input|output|common|neutral|hot|motor|sensor|extend|retract|brake|switch|battery|data|can|rx|tx)', re.I)
+def looks_like_pinout(text):
+    t=text or ''
+    rows={m.group(1).upper() for m in _PINROW.finditer(t)}
+    if len(rows)>=3: return True
+    if _PINHEAD.search(t):
+        tab=len(re.findall(r'(?m)^\s*\d{1,2}\s*$|(?<![\w.])\d{1,2}\s+(?:'+COL+r'|\+?12\s*v|ground|gnd|power|signal|motor|sensor)\b', t, re.I))
+        if tab>=3: return True
+    return False
+_INSPECT=re.compile(r'\b(?:check|inspect|verify|examine|make sure|ensure|look|confirm|test)\w*\b[^.;\n]{0,70}?\b(?:harness(?:es)?|connectors?|connections?|wir(?:e|es|ing)|plugs?|terminals?|pigtails?|leads?)\b', re.I)
+_COND=re.compile(r'pinch|damag|\btight|properly connected|connected properly|secure|fully seated|\bseated|repair or replace|continuity|loose|corro|chaf|broken|fray|proper connection|good connection|poor connection|bad connection|burn|melt|crack|bent (?:pin|terminal)|backed out|pushed back|kink|worn|abrad|exposed wire|frayed|dirty|oxid', re.I)
+_IMPER=re.compile(r'(?:^|[\n.•·▪●;:]\s*|\b\d{1,2}[.)]\s*|\b[A-H][.)]\s+|\bthen\s+|\balso\s+|\bfirst\s+|\bplease\s+)$', re.I)
+def looks_like_harness_inspection(text):
+    t=text or ''
+    for m in _INSPECT.finditer(t):
+        if not _IMPER.search(t[max(0,m.start()-12):m.start()]): continue
+        if re.search(r'duct|hose|gas\b|water|pipe|plumb|fitting|fuel|propane|air line|sewer|drain', m.group(), re.I): continue
+        end=re.search(r'[.\n](?=\s*[A-Z0-9•])', t[m.end():m.end()+220])
+        w=t[m.start():m.end()+(end.start() if end else 220)]
+        if _COND.search(w) and not re.search(r'\bgas\b|leak|duct|pipe|plumb|fitting|hose|water', w, re.I): return True
+    return False
+_STRONG=re.compile(r'\b(harness|connector|junction|terminal|fuse|ground|gnd|relay|splice|awg|wire|wiring|breaker|plug|pin|solenoid|switch|battery|\+12v?|12\s*v(?:dc)?|ignition|negative|positive|power)\b', re.I)
+def label_lines(text):
+    ls=[l.strip() for l in (text or '').splitlines() if l.strip()]
+    short=[l for l in ls if len(l.split())<=4]
+    return ls, short
+def looks_like_wiring_drawing(text):
+    t=text or ''
+    one=re.sub(r'\s+',' ',t)
+    if len(one)>1400: return False
+    ls,short=label_lines(t)
+    if len(ls)<5 or len(short)/len(ls)<0.7: return False
+    sentences=len(re.findall(r'(?:\b\w+\b[ ,]+){8,}\w+[.!?](?:\s|$)', one))
+    if sentences>2 or re.search(r'callout\s+part|part\s*#\s*description|table of contents|\bitem\s+(?:no\.?|#)?\s*part|\bparts? list\b|flow ?chart', one, re.I): return False
+    strong={m.group(1).lower() for m in _STRONG.finditer(t)}
+    strong={ 'ground' if s=='gnd' else s for s in strong}
+    wiring={'harness','connector','junction','terminal','fuse','relay','splice','awg','wire','wiring','breaker','pin'}
+    return len(strong & wiring)>=3 and len(strong)>=5
+
+_BLOCKPH=re.compile(r'block diagram|system diagram|interconnect(?:ion)? diagram|harness (?:layout|routing|diagram)', re.I)
+_CONN=re.compile(r'\b(harness(?:es)?|junction|interconnect)\b', re.I)
+_COMP=re.compile(r'\b(controller|motor|switch|module|sensor|pump|battery|panel|receiver|router|power|converter|inverter|actuator|keypad|touch ?pad|relay|solenoid|valve)\b', re.I)
+def is_label_page(text):
+    t=text or ''; one=re.sub(r'\s+',' ',t)
+    if len(one)>1400: return False
+    ls,short=label_lines(t)
+    if len(ls)<5 or len(short)/len(ls)<0.7: return False
+    sentences=len(re.findall(r'(?:\b\w+\b[ ,]+){8,}\w+[.!?](?:\s|$)', one))
+    if sentences>2 or re.search(r'callout\s+part|part\s*#\s*description|table of contents|\bitem\s+(?:no\.?|#)?\s*part|\bparts? list\b', one, re.I): return False
+    return True
+def looks_like_block_diagram(text):
+    t=text or ''
+    if re.search(r'table of contents', t, re.I) or looks_like_parts_list(t): return False
+    if _BLOCKPH.search(t) and len(re.sub(r'\s+',' ',t))<2500 and _COMP.search(t): return True
+    if not is_label_page(t): return False
+    if len(re.findall(r'(?m)^\s*\d{1,2}[.)]\s+[A-Z][a-z]+', t))>=2 or re.search(r'flow ?chart|\bYES\b.*\bNO\b', t): return False
+    conn=len(_CONN.findall(t)); comp={m.group(1).lower() for m in _COMP.finditer(t)}
+    return conn>=2 and len(comp)>=2
+
+
+
+# v4.20.15 (Chase t1806u): troubleshooting flowcharts and symptom / cause / remedy tables were reviewed as "no procedure"
+# (L355 flowcharts, L164 p.8 "Fault  Possible Cause  Remedial Action"). A heading row or a flowchart title is required.
+_TT_HEAD = re.compile(
+    r"troubleshoot(?:ing)?\s+(?:flow\s?chart|table|chart|tree)|diagnostic\s+flow\s?chart|"
+    r"\b(?:problem|symptom|fault|issue|condition|trouble)s?\b[^\n]{0,40}?\b(?:possible\s+|probable\s+)?causes?\b[^\n]{0,60}?"
+    r"\b(?:remed(?:y|ies|ial action)|solutions?|corrective action|action to take|what to do|correction|fix)\b|"
+    r"\bcauses?\b[^\n]{0,30}?\b(?:remed(?:y|ies)|solutions?|action to take)\b",
+    re.I)
+def looks_like_trouble_table(text: str) -> bool:
+    t = _oneline(text or "")
+    if re.search(r"table of contents|\.{5,}\s*\d", t, re.I):
+        return False
+    for m in _TT_HEAD.finditer(t):
+        # "the Troubleshooting Chart on the previous page", "Page 16, ... troubleshooting flowchart": a pointer, not the table
+        before = t[max(0, m.start() - 30):m.start()].lower()
+        after = t[m.end():m.end() + 30].lower()
+        if re.search(r"\b(?:the|see|refer to|utilizing|page \d+,?)\s*$", before) or re.search(r"^\s*(?:on|in) (?:the )?(?:previous|next|following) page|^\s*on page", after):
+            continue
+        return True
+    # "Troubleshooting Guide" is also a running header on override / operation pages (L215 p.7): it counts only with a
+    # symptom / remedy structure on the page.
+    return bool(re.search(r"troubleshoot(?:ing)?\s+guide", t, re.I) and re.search(
+        r"\b(?:possible cause|probable cause|remed(?:y|ies)|solution|what to do|corrective action)\b|\byes\b.{0,200}\bno\b", t, re.I))
+
+# v4.20.15 (Chase t1807u, test16): removal / installation / replacement steps that never got the official tag. A real R&I
+# page names the job in a heading or an "outlines the procedure for replacing" line AND gives hands-on steps. Warranty
+# labor wording, software / firmware / app installs and "see the install manual" pointers are not R&I.
+_RI_WORD = r"(?:removal|replacement|installation|installing|replacing|removing|reinstallation|reinstalling|re-installation)"
+# A heading line, not a sentence: "Slide Room Installation", "Motor Replacement Process", "Installing the Hydraulic
+# Power Unit", "TO REMOVE MODULE". Up to 6 words, no sentence period.
+_RI_HEAD = re.compile(
+    r"(?m)^[ \t]*(?:\d{1,2}[.)]\s*|[A-Z]\.\s+|fig(?:ure)?\.?\s*\d+[a-z]?\s+)?(?:"
+    r"(?:[A-Za-z][\w/&'\-®™]*\s+){0,6}" + _RI_WORD + r"(?:\s+(?:procedure|process|instructions|steps|guide))?"
+    r"|(?:installing|replacing|removing|reinstalling|to remove|to replace|to install|removal of|replacement of|installation of|install)"
+    r"(?:\s+[A-Za-z0-9][\w/&'\-®™]*){1,8}"
+    r")\s*:?[ \t]*$", re.I)
+_RI_LINE = re.compile(
+    r"outlines the (?:procedure|process|steps) for (?:replacing|installing|removing)|"
+    r"(?:steps|procedure|instructions) (?:to|for) (?:replac|remov|install)\w*|"
+    r"(?:assembly|unit|motor|module|board|cylinder|rack|bracket|glass|panel) (?:removal|replacement) (?:procedure|instructions|steps)|"
+    r"instructions to (?:replace|remove|install)\b", re.I)
+_RI_NOT = re.compile(
+    r"labor charges|limited warranty|warranty (?:covers|period|does not)|firmware|software|\bapp\b|usb driver|micro ?sd|"
+    r"for details on how to install|see (?:the|its) (?:user|install\w*) manual|proceeding to install or operate|"
+    r"to install, operate or service|professional-grade mobile router", re.I)
+_RI_VERB = re.compile(
+    r"\b(?:remove|install|disconnect|loosen|unscrew|tighten|attach|slide|lift|reconnect|insert|replace|mount|secure|torque|"
+    r"unplug|pull|detach|cut|drill|position|align|reattach|reinstall|lower|raise|push|rotate|turn|place|apply|measure|"
+    r"connect|route|retain|assemble|reassemble|prepare|wrap|snap|fasten|bolt|screw|seat|locate|support|open|clean)\b", re.I)
+_RI_STEP = re.compile(r"(?m)(?:^|\s)(?:step\s*\d{1,2}|\d{1,2}[.)])\s+[A-Z]|^\s*[•●▪\-]\s*[A-Z]")
+def looks_like_ri_procedure(text: str) -> bool:
+    raw = _without_boilerplate(text or "")
+    line = _oneline(raw)
+    if re.search(r"table of contents|\.{5,}\s*\d", line, re.I) or re.search(r"\bcontents\b", line[:150], re.I):
+        return False
+    head = _RI_HEAD.search(raw)
+    if head and re.fullmatch(r"\s*(?:installation|removal|replacement)\s*", head.group(), re.I) and re.search(
+            r"safety alert|for your safety|\bintroduction\b|system description|read all instructions", line[:600], re.I):
+        head = None   # a bare "Installation" heading on a cover / safety / intro page (L876 p.1, L2421 p.1)
+    while head and re.search(r"installation\s*(?:and|&)\s*(?:operat|owner|user|service)|installation (?:manual|guide)|"
+                             r"\bwarnings?\b|\bsafety\b|\bcontents\b|\bwarranty\b", head.group(), re.I):
+        head = _RI_HEAD.search(raw, head.end())
+    lead = _RI_LINE.search(line)
+    if not lead and re.search(r"(?:^|\n)\s*(?:(?:before|prior to) )?operation\b|prior to operation|^(?!.*\b(?:unexpected|motor|during) operation).{0,240}\boperation\b|what.s in the box|box contents|\bunpair|\bpairing\b", line[:260], re.I):
+        return False
+    if not (head or lead) and len(re.findall(
+            r"(?m)(?:^|\s)(?:step\s*)?\d{1,2}[.)]\s+(?:carefully\s+|then\s+)?(?:remove|install|disconnect|reconnect|reinstall|"
+            r"replace|unscrew|detach|unbolt|place (?:the )?new|slide the new|pull (?:the )?(?:old )?\w+ (?:up|out))\b", raw, re.I)) >= 2 \
+            and not _RI_NOT.search(line) and not re.search(
+                r"override|fault code|error code|troubleshoot|maintenance|safety instructions|storage|blink|program", line, re.I):
+        # a continuation page of an R&I job: steps 6-8 "Pull motor up ... to remove it", "Place new motor ..." (L6 p.15)
+        return True
+    if not (head or lead):
+        # A continuation page of an installation / replacement manual (running header "... Installation and Owner's
+        # Manual", steps 7-26 of the job): hands-on mounting steps count without a new heading.
+        if re.search(r"installation\s*(?:and|&)\s*owner|replacement (?:instructions|procedure)|installation instructions", line, re.I):
+            hands = len(re.findall(r"\b(?:install|remove|bolt|screw|drill|mount|attach|insert|tighten|torque|secure|"
+                                   r"reassembl\w*|disassembl\w*|reinstall|detach)\b", line, re.I))
+            if len(_RI_STEP.findall(raw)) >= 3 and hands >= 5 and not _RI_NOT.search(line):
+                return True
+        return False
+    steps = len(_RI_STEP.findall(raw))
+    verbs = len(_RI_VERB.findall(line))
+    hard_not = re.search(r"labor charges|limited warranty|firmware|software update|usb driver|micro ?sd", line, re.I)
+    if _RI_NOT.search(line) and not lead and (hard_not or not (head and steps >= 4 and verbs >= 4)):
+        return False
+    if re.search(r"important safety|safety instructions|safety warnings|general safety", line, re.I) and not lead:
+        return False
+    if not lead and (looks_like_wiring_drawing(raw) or looks_like_parts_list(raw)):
+        return False
+    return (steps >= 3 and verbs >= 3) or (steps >= 2 and verbs >= 5)
+
+
 def _classify_procedures(raw: str, line: str) -> dict:
     """Procedure tags only (sync / zero / cal / prog / pair / reset). Shared by classify()."""
     out: dict[str, str] = {}
@@ -531,6 +714,27 @@ def classify(text: str, *, is_toc: bool = False, is_cover: bool = False,
             out[TAG_OP] = "operation or how-to-use page"
         else:
             out[TAG_NONE] = "reviewed: no service procedure on this page"
+    # v4.20.15 (Chase t1806u / t1807u): the wiring family, troubleshooting tables and R&I steps. Added AFTER the
+    # v4.20.14 rules so they never switch off a v4.20.14 fallback tag (those tags stay exactly as they were).
+    new = {}
+    if not (TAG_TOC in out or TAG_COVER in out):
+        if TAG_PIN not in out and looks_like_pinout(raw):
+            new[TAG_PIN] = "page assigns pins / terminals to signals or colors"
+        if TAG_WIR not in out and TAG_PARTS not in out and looks_like_wiring_drawing(raw):
+            new[TAG_WIR] = "page is a wiring drawing (harness, fuse, terminal and power labels)"
+        if looks_like_wire_color_code(raw):
+            new[TAG_COLOR] = "page says what each wire color is for"
+        if looks_like_harness_inspection(raw):
+            new[TAG_HARNESS] = "page tells the tech to inspect harnesses / connectors for damage or bad connections"
+        if TAG_WIR not in out and TAG_WIR not in new and looks_like_block_diagram(raw):
+            new[TAG_BLOCK] = "page is a block diagram or harness layout"
+        if TAG_TROUBLE not in out and looks_like_trouble_table(raw):
+            new[TAG_TROUBLE] = "page is a troubleshooting flowchart or symptom / cause / remedy table"
+        if TAG_REM not in out and looks_like_ri_procedure(raw):
+            new[TAG_REM] = "page has removal / replacement / installation steps"
+    if new:
+        out.pop(TAG_NONE, None)
+        out.update(new)
     return {k: v for k, v in out.items() if k in CANONICAL_TAGS}
 
 
@@ -796,7 +1000,7 @@ def tag_supported(text: str, tag: str, **flags) -> bool:
     if tag == TAG_PARTS:
         return looks_like_parts_list(text or "")
     if tag == TAG_REM:
-        return looks_like_install_procedure(text or "")
+        return looks_like_install_procedure(text or "") or looks_like_ri_procedure(text or "")
     line = _oneline(_without_boilerplate(text or ""))
     weak = {
         TAG_WIR: r"\bwir(?:e|ing|es)\b|\bschematic\b|\bharness\b",
@@ -814,6 +1018,9 @@ def tag_supported(text: str, tag: str, **flags) -> bool:
         TAG_COVER: r".",
         TAG_OP: r"\boperation\b|\boperate\b|\bon/off\b|\bcooling mode\b|press the",
         TAG_DIAGRAM: r"\bfig(?:ure)?\b|\bdrawing\b|\bdiagram\b",
+        TAG_COLOR: r"\b(?:black|red|white|green|blue|brown|yellow|orange|purple|gr[ae]y)\b",
+        TAG_HARNESS: r"\bharness|\bconnect|\bwir(?:e|es|ing)\b|\bplug|\bterminal",
+        TAG_BLOCK: r"\bharness|\bjunction|\binterconnect|\bdiagram|\bcontroller|\bmodule",
         TAG_NONE: r".",
     }.get(tag)
     return bool(weak and re.search(weak, line, re.I))
@@ -961,10 +1168,52 @@ def accuracy_class_failures(index_db, *, tsv_path=None) -> dict:
     }
 
 
+# v4.20.15 (Chase t1806u / t1807u): a page the v4.20.15 detectors call a wire color code, pinout, wiring drawing,
+# harness inspection, block diagram, troubleshooting table or R&I procedure must carry that tag.
+V42015_CLASSES = (
+    ("unlabeled_wire_colors", TAG_COLOR, "looks_like_wire_color_code"),
+    ("unlabeled_pinouts", TAG_PIN, "looks_like_pinout"),
+    ("unlabeled_wiring_drawings", TAG_WIR, "looks_like_wiring_drawing"),
+    ("unlabeled_harness_checks", TAG_HARNESS, "looks_like_harness_inspection"),
+    ("unlabeled_block_diagrams", TAG_BLOCK, "looks_like_block_diagram"),
+    ("unlabeled_trouble_tables", TAG_TROUBLE, "looks_like_trouble_table"),
+    ("unlabeled_ri_steps", TAG_REM, "looks_like_ri_procedure"),
+)
+
+
+def v42015_unlabeled(index_db, *, tsv_path=None) -> dict:
+    out = {name: [] for name, _, _ in V42015_CLASSES}
+    for p in iter_searchable_pages(index_db, tsv_path=tsv_path):
+        topics = split_topics(p["topics"])
+        text = p["text"] or ""
+        if p["is_toc"] or p["is_cover"] or TAG_TOC in topics or TAG_COVER in topics or re.search(
+                r"table of contents|\.{5,}\s*\d", text, re.I):
+            continue
+        for name, tag, fn in V42015_CLASSES:
+            if tag in topics:
+                continue
+            if tag == TAG_WIR and TAG_PARTS in topics:
+                continue
+            if tag == TAG_BLOCK and TAG_WIR in topics:
+                continue
+            if globals()[fn](text):
+                out[name].append(p)
+    return out
+
+
+def title_maker_failures(index_db) -> list:
+    """Docs whose title names a library maker that is not in their brand / also_brand (pagefinder.maker_family)."""
+    from pagefinder import maker_family, search
+    lib = search.Library(index_db)
+    return maker_family.title_maker_failures(lib.docs.values())
+
+
 def release_gate_failures(index_db, *, tsv_path=None) -> dict:
     """The CI / release gate: any unreviewed page or label-vs-text inconsistency fails the release."""
     acc = accuracy_class_failures(index_db, tsv_path=tsv_path)
     return {
+        **v42015_unlabeled(index_db, tsv_path=tsv_path),
+        "title_names_other_maker": title_maker_failures(index_db),
         "unreviewed": unreviewed_pages(index_db, tsv_path=tsv_path),
         "contradicting": contradicting_labels(index_db, tsv_path=tsv_path),
         "overbroad": overbroad_labels(tsv_path=tsv_path),

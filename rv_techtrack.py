@@ -1,5 +1,6 @@
 """
-RV TechTrack v4.20.14
+RV TechTrack v4.20.15
+- v4.20.15: Maker family and label pass (Chase 2026-12-01 t1806u / t1807u, test15 + test16). A maker name now also matches a manual's title, product line and keywords, and a reviewed maker-family list (pagefinder/maker_family.tsv) links Lippert and its brands (Schwintek, Furrion, Power Gear, Kwikee, Girard and the rest) both ways; "in-wall" keeps its compound word; ranking puts an exact product line, then troubleshooting / service manuals first. Grok's primer and the search_pages tool say to search the whole unit type with no doc_ids before saying any procedure (R&I steps included), diagram, chart or spec is not in the library; a narrowed search_pages result says how much it covered. New page labels: wire color code, harness / connector inspection, block diagram / harness layout, plus wiring drawings, pinouts, troubleshooting tables and R&I steps across the whole library, with release-gate classes. The GD turn log is retried, kept on the server and sent with the next turn when R2 refuses it, is published even when a stop / rerun cuts the turn, and a log json cannot write is made plain instead of dropped (test16 turn 5). No new rules.
 - v4.20.14: Split the bundled reset/calibration/programming page tag into separate procedure tags, add a synchronizing-motors tag (with recal/resync so shop wording finds the page), retag confirmed sync and zero-point pages, clean the 315 bundled pages, label later-loaded manuals, and tag new manuals at load; the main GD answer uses medium reasoning (temperature 0.7 unchanged) (Chase 2026-12-01 t1785u / t1789u).
 - v4.20.13: Repair complete switches a diag-complete job to repair complete (one short line, no second access question); the web gate also opens on an empty library search narrowed to the unit (tagged turn-log line WEB_GATE_OPENED_EMPTY_NARROWED); the smart (meaning/embedding) search, fastembed, onnxruntime and the passage vector files are removed (word-match search only); a repair field Grok leaves out keeps its value (Chase 2026-11-28 t1741u).
 - v4.20.12: Second audit fixes (Chase 2026-11-28 t1741u). Opening a saved job brings back its own category and model and drops the previous job's help choice; Open also clears the per-tech double-send store, so a short reply kept from the job before it is never reused; a web document opened with open_web_document stays cited when Grok cites its address; TT_STARTUP prints again when the version or commit changes (hot reload after a push), once per change; a skipped public-fetch test now calls the fetch that is still in the code, with a guard so a skipped test cannot point at deleted code; unused fpdf2 removed from requirements.
@@ -232,7 +233,7 @@ _GDC_STALE_GUARD_ATTRS = (
 # A cached module is dropped when the stamp is missing or not this revision,
 # even if every older function name is still present. Equality, not sort order:
 # "v4.19.10" is not older than "v4.19.9" as text.
-_GDC_REQUIRED_REVISION = "v4.20.14"
+_GDC_REQUIRED_REVISION = "v4.20.15"
 # Import order. gd_llm and the photo helper have no app import at load time.
 # manual_figures is next because the coach and the figure bank import it while
 # they load. The coach is before the figure bank, which imports it.
@@ -642,10 +643,15 @@ def r2_delete_object(key: str) -> bool:
         return False
 
 
+R2_LAST_PUT_ERROR = {}   # v4.20.15: key -> why the last put of that key failed (type + first line of the message)
+
+
 def r2_put_bytes(file_obj, key: str, content_type: str = "application/octet-stream") -> bool:
     """Upload bytes to R2. Bulk import uses this so a failed file does not write a page error."""
     client = get_r2_client()
     if not client or not key:
+        if key:
+            R2_LAST_PUT_ERROR[key] = "R2 not set up"
         return False
     try:
         client.put_object(
@@ -654,8 +660,12 @@ def r2_put_bytes(file_obj, key: str, content_type: str = "application/octet-stre
             Body=file_obj,
             ContentType=content_type or "application/octet-stream",
         )
+        R2_LAST_PUT_ERROR.pop(key, None)
         return True
-    except Exception:
+    except Exception as e:   # v4.20.15: the reason is kept (type + first line, no secrets) for the caller's tagged fallback
+        R2_LAST_PUT_ERROR[key] = f"{type(e).__name__}: {str(e).splitlines()[0][:200] if str(e) else ''}"
+        while len(R2_LAST_PUT_ERROR) > 20:
+            R2_LAST_PUT_ERROR.pop(next(iter(R2_LAST_PUT_ERROR)))
         return False
 
 
@@ -2737,12 +2747,80 @@ def _gd_log_text(text, cap=GD_TURN_LOG_TEXT_CAP):
     return kept + f" [...cut here: {len(kept)} of {len(text)} characters kept]"
 
 
+GD_TURN_LOG_PUT_TRIES = 3          # v4.20.15 (test16 turn 5): a turn log upload is tried this many times
+GD_TURN_LOG_RETRY_SECONDS = (0.5, 1.5)
+GD_TURN_LOG_SPOOL_KEEP = 50         # unsent turn logs kept on disk (oldest dropped) and sent with the next turn
+
+
+def _gd_turn_log_spool_path():
+    import tempfile
+    return os.environ.get("GD_TURN_LOG_SPOOL") or os.path.join(tempfile.gettempdir(), "gd_turn_log_spool.jsonl")
+
+
+def _gd_jsonable(obj, _seen=None):
+    """v4.20.15: what json.dumps cannot take (tuple / object dict keys, a dict that holds itself) made plain, so a turn log
+    is never dropped for its shape."""
+    _seen = _seen or set()
+    if isinstance(obj, (str, int, float, bool)) or obj is None:
+        return obj
+    if id(obj) in _seen:
+        return "[circular]"
+    if isinstance(obj, dict):
+        _seen = _seen | {id(obj)}
+        return {str(k): _gd_jsonable(v, _seen) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        _seen = _seen | {id(obj)}
+        return [_gd_jsonable(v, _seen) for v in obj]
+    return str(obj)
+
+
+def _gd_turn_log_put(body: bytes, key: str, tries=None):
+    """(ok, tries, why). Tried `tries` (GD_TURN_LOG_PUT_TRIES) times with a short wait between; why = the last failure's
+    reason. No retry when R2 is not set up at all (nothing to wait for)."""
+    why = ""
+    tries = GD_TURN_LOG_PUT_TRIES if tries is None else tries
+    for n in range(1, tries + 1):
+        try:
+            if r2_put_bytes(body, key, "application/json"):
+                return True, n, ""
+            why = (R2_LAST_PUT_ERROR.get(key) if isinstance(globals().get("R2_LAST_PUT_ERROR"), dict) else "") or \
+                "R2 not set up or the upload failed"
+        except Exception as e:
+            why = f"{type(e).__name__}: {str(e).splitlines()[0][:200] if str(e) else ''}"
+        if why == "R2 not set up":
+            return False, n, why
+        if n < tries:
+            time.sleep(GD_TURN_LOG_RETRY_SECONDS[min(n - 1, len(GD_TURN_LOG_RETRY_SECONDS) - 1)])
+    return False, tries, why
+
+
+def _gd_turn_log_spool(entries):
+    path = _gd_turn_log_spool_path()
+    entries = list(entries)[-GD_TURN_LOG_SPOOL_KEEP:]
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        for e in entries:
+            fh.write(json.dumps(e) + "\n")
+    os.replace(tmp, path)
+
+
+def _gd_turn_log_spooled():
+    try:
+        with open(_gd_turn_log_spool_path(), encoding="utf-8") as fh:
+            return [json.loads(x) for x in fh if x.strip()]
+    except FileNotFoundError:
+        return []
+
+
 def _gd_publish_turn_log(log, user_msg=None, reply=None):
     """2026-11-27 (Chase, "find its tool log"): the per-turn tool log (gd_turn's record: tool calls, pages opened, web
     searches, page images, tokens, cost) also goes to the Manage app logs (stdout) and to R2 gd-turn-logs/<date>/, so a
     test job can be read after the fact. Since v4.20.3 (Chase "yes", 2026-11-27) it also carries the tech's message and
     Grok's reply for the turn (tech_message / reply, each capped near 8 KB with a cut marker). No secrets. A failure here
-    never touches the turn."""
+    never touches the turn.
+    v4.20.15 (test16 turn 5 never reached R2): a log json.dumps cannot take is made plain instead of dropped (tagged
+    turn_log_json); the R2 upload is tried GD_TURN_LOG_PUT_TRIES times; a log that still did not upload is kept on disk
+    (tagged turn_log_r2, with the reason) and sent with the next turn's log under its own original key."""
     import gd_errors
 
     if not log:
@@ -2756,10 +2834,21 @@ def _gd_publish_turn_log(log, user_msg=None, reply=None):
             log["tech_message"] = _gd_log_text(user_msg)
         if reply is not None:
             log["reply"] = _gd_log_text(reply)
+    except Exception as e:
+        gd_errors.emit(gd_errors.TAG_ERROR, **gd_errors.error_record(e, "turn_log_build"))
+        log = {"event": "turn_log_build_failed", "error": type(e).__name__}
+    try:
         line = json.dumps(log, default=str)
     except Exception as e:
-        gd_errors.emit(gd_errors.TAG_ERROR, **gd_errors.error_record(e, "turn_log_json"))
-        return
+        # v4.20.15: before, this returned and the turn had no GD_TURN line and no R2 copy at all
+        try:
+            line = json.dumps(_gd_jsonable(log), default=str)
+            gd_errors.emit(gd_errors.TAG_FALLBACK, where="turn_log_json", why="turn log had a shape json could not "
+                           "write (made plain and published)", error=type(e).__name__)
+        except Exception as e2:
+            gd_errors.emit(gd_errors.TAG_ERROR, **gd_errors.error_record(e2, "turn_log_json"))
+            line = json.dumps({"event": "turn_log_unwritable", "error": type(e2).__name__,
+                               "turn": str(log.get("turn")) if isinstance(log, dict) else ""})
     try:
         print("GD_TURN " + line, flush=True)
     except Exception:   # stdout closed; the R2 copy below still goes
@@ -2772,9 +2861,32 @@ def _gd_publish_turn_log(log, user_msg=None, reply=None):
             chat = "new"
         key = (f"gd-turn-logs/{time.strftime('%Y-%m-%d', now)}/"
                f"{time.strftime('%Y%m%dT%H%M%SZ', now)}-{int(time.time() * 1000) % 1000:03d}-{chat}.json")
-        if not r2_put_bytes(line.encode("utf-8"), key, "application/json"):
-            gd_errors.emit(gd_errors.TAG_FALLBACK, where="turn_log_r2", why="turn log not saved to R2 (R2 not set up or "
-                           "the upload failed); the GD_TURN line above is the only copy")
+        waiting = []
+        try:
+            waiting = _gd_turn_log_spooled()
+        except Exception as e:
+            gd_errors.emit(gd_errors.TAG_FALLBACK, where="turn_log_spool_read", why="kept turn logs not read",
+                           error=type(e).__name__)
+        still = []
+        for i, old in enumerate(waiting):   # earlier turn logs that did not upload go first, under their own keys
+            ok, _, _ = _gd_turn_log_put(old["line"].encode("utf-8"), old["key"], tries=1)
+            if ok:
+                print("GD_TURN_LOG_LATE " + json.dumps({"key": old["key"]}), flush=True)
+            else:   # R2 still down: keep the rest for the next turn without waiting on each one
+                still.extend(waiting[i:])
+                break
+        ok, tries, why = _gd_turn_log_put(line.encode("utf-8"), key)
+        if not ok:
+            still.append({"key": key, "line": line})
+            gd_errors.emit(gd_errors.TAG_FALLBACK, where="turn_log_r2", why="turn log not saved to R2 after "
+                           f"{tries} {'try' if tries == 1 else 'tries'} ({why}); kept on this server and sent with the next turn; the GD_TURN line "
+                           "above is the copy until then", key=key)
+        if waiting or still:
+            try:
+                _gd_turn_log_spool(still)
+            except Exception as e:
+                gd_errors.emit(gd_errors.TAG_FALLBACK, where="turn_log_spool_write", why="unsent turn log not kept on "
+                               "disk; the GD_TURN line is the only copy", error=type(e).__name__, key=key)
     except Exception as e:
         gd_errors.emit(gd_errors.TAG_ERROR, **gd_errors.error_record(e, "turn_log_r2", secrets=_gd_secret_values()))
 
@@ -2842,7 +2954,12 @@ def _gd_official_reply(user_msg, category_name, model_text, history, pin_store=N
             page_image_fn=page_image_fn,
             picture_request=bool(picture_request),   # v4.20.7: web waits for the library on a picture turn
         )
-    except Exception as e:
+    except BaseException as e:
+        if not isinstance(e, Exception):
+            # v4.20.15 (test16 turn 5): a Streamlit stop / rerun (not an Exception) still leaves a turn log line
+            _gd_publish_turn_log({"event": "turn_interrupted", "error": type(e).__name__,
+                                  "unit": {"category": category_name or "", "model_text": model_text or ""}}, user_msg, None)
+            raise
         # v4.20.9 (audit H3): no generic "could not reach the AI". The tech gets the real reason in one plain line
         # (timeout / xAI error with its status code / a bug in the app), stdout gets a GD_ERROR line and the GD turn log
         # (Manage app logs + R2 gd-turn-logs/) gets the failed turn with the error type and a traceback summary.
@@ -2852,23 +2969,31 @@ def _gd_official_reply(user_msg, category_name, model_text, history, pin_store=N
         _gd_publish_turn_log({"event": "turn_failed", "error": rec,
                               "unit": {"category": category_name or "", "model_text": model_text or ""}}, user_msg, line)
         return line
+    published = False
     try:
-        # 2026-11-24 (M1066): a reply that confirms a cause or a recommendation puts it in the job record even when the
-        # state block did not carry it, so the work order and the warranty story have it.
-        import gd_story
-        gd_story.record_reply_findings(pin_store.get(gd_turn.STORE_KEY), result.get("reply") or "")
-    except Exception as e:
-        gd_errors.fallback("reply_findings", "cause / recommendation from the reply not recorded", exc=e)
-    for c in result.get("cited") or []:
         try:
-            # The warranty story and source ledger are keyed by manual TITLE (parse_cited_pages_from_text), so the
-            # cited doc id is turned into its library title here; an unknown id stays as the id.
-            record_cited_pages(f"📖 Source: {_gd_page_finder().doc_title(c.get('doc_id'))} - page {c.get('page')}")
+            # 2026-11-24 (M1066): a reply that confirms a cause or a recommendation puts it in the job record even when the
+            # state block did not carry it, so the work order and the warranty story have it.
+            import gd_story
+            gd_story.record_reply_findings(pin_store.get(gd_turn.STORE_KEY), result.get("reply") or "")
         except Exception as e:
-            gd_errors.fallback("cited_ledger", "a cited page was left out of the source ledger", exc=e,
-                               doc_id=str(c.get("doc_id")), page=str(c.get("page")))
-    # v4.20.11: published after the reply-findings and cited-ledger steps, so their fallbacks land in THIS turn's log
-    _gd_publish_turn_log(result.get("log"), user_msg, result.get("reply"))   # Manage app logs + R2 gd-turn-logs/
+            gd_errors.fallback("reply_findings", "cause / recommendation from the reply not recorded", exc=e)
+        for c in result.get("cited") or []:
+            try:
+                # The warranty story and source ledger are keyed by manual TITLE (parse_cited_pages_from_text), so the
+                # cited doc id is turned into its library title here; an unknown id stays as the id.
+                record_cited_pages(f"📖 Source: {_gd_page_finder().doc_title(c.get('doc_id'))} - page {c.get('page')}")
+            except Exception as e:
+                gd_errors.fallback("cited_ledger", "a cited page was left out of the source ledger", exc=e,
+                                   doc_id=str(c.get("doc_id")), page=str(c.get("page")))
+        # v4.20.11: published after the reply-findings and cited-ledger steps, so their fallbacks land in THIS turn's log
+        _gd_publish_turn_log(result.get("log"), user_msg, result.get("reply"))   # Manage app logs + R2 gd-turn-logs/
+        published = True
+    finally:
+        if not published:
+            # v4.20.15 (test16 turn 5): a stop / rerun between the reply and the publish no longer loses the turn's log
+            _gd_publish_turn_log({**(result.get("log") or {}), "event": "turn_interrupted_after_reply"},
+                                 user_msg, result.get("reply"))
     st.session_state["gd_last_cited"] = list(result.get("cited") or [])
     st.session_state["gd_last_turn_pages"] = list(result.get("turn_pages") or [])   # v4.20.6: for the tech's picture
     st.session_state["gd_last_drawn"] = list(getattr(page_image_fn, "drawn", None) or ())   # (doc_id, sheet) keys only

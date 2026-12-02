@@ -720,6 +720,15 @@ Open issues/PRs beyond #12: GitHub once reported `open_issues_count: 5` — **wh
 - Added: `gd_primer.md` (one plain description of TechTrack, loaded by `gd_prompt.py` as the only guidance text); `gd_official.py` web lookup tool (port of the live official-manual fetcher, no gate by library, tech ask or domain), wired as `web_fn`. Kept: library data and labels, page finder/search, state-block format, session handling, PDF rendering.
 - Profiles: GD-PROFILE and PDF-PROFILE are now short descriptive statements (v2.0); PROFILE-CHANGE-LOG row added.
 
+### v4.20.15 — 2026-12-01 — maker family, in-wall ranking, widened re-search wording, full-library wiring / trouble / R&I labels, turn log that always lands (Chase t1806u / t1807u; test15 + test16)
+- Built on v4.20.14 (`22d47f2`). No paid calls; not pushed. Model, temperature 0.7 and medium reasoning unchanged.
+- Maker match reads title / product line / alt titles, plus the reviewed maker family (`pagefinder/maker_family.tsv`, Schwintek and the other Lippert brands, linked both ways; Everchill / Greystone to Lippert only). `gd_tools._brand_how`, `pagefinder/search.py`.
+- Ranking: "in-wall" kept as one word; a real product line named by the tech ranks first after the model tag, then title words, then service / diagnostic manuals, then relevance.
+- Primer and `search_pages` text: before saying any procedure (removal / installation / replacement included), diagram, chart or spec is missing, search by unit type with no doc_ids; narrowed searches return a `scope` line.
+- Full-library label pass: 2,023 pages in 965 manuals (R&I +1,019, harness +576, color +178, trouble +162, wiring +92, block +66, pinout +43, NONE -143). New release-gate classes `unlabeled_*` and `title_names_other_maker`, all 0. Shipped index re-applied (L435 brand Schwintek, also_brands rows).
+- Turn log (test16 turn 5 missing in R2): R2 put retried 3x with the reason kept, failed logs spooled and sent on the next turn (`GD_TURN_LOG_LATE`), json failures publish a plain copy (fallback `turn_log_json`), stop/rerun publishes `turn_interrupted`. `rv_techtrack.py`.
+- Details: `BUILD-v42015.md`. Tests: `tests/test_gd_v42015_2026_12_01.py`.
+
 ### v4.20.14 — 2026-12-01 — procedure page tags split, full-library labels, hard release gate, medium reasoning on the main GD answer (Chase t1785u / t1789u / t1797u / t1798u)
 - Built on v4.20.13 (`56f65fc`). No paid calls. Model (grok-4.3), temperature 0.7 (main answer only), request/message order, primer rules and the library-first web gate are unchanged; no push in this change.
 - The bundled Phase B tag `reset / calibration / programming procedure` is retired. Pages now get separate tags when the text actually teaches the procedure: reset, zero-point calibration (set zero point / recal), programming, pairing, calibration, and `synchronizing motors / room travel sync (recal / resync)`. Error-chart remedy cells are not tagged as calibration. Confirmed sync (28) and zero-point (26) pages, the 315 bundled pages, and later-loaded manuals (from ~L901) are retagged from page text. `pagefinder/page_topics.py`, `pagefinder/doc_fixes.tsv`.

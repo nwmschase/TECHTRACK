@@ -65,7 +65,9 @@ FUNCTION_SPECS = [
      "parameters": {"type": "object", "properties": {"doc_id": {"type": "string"}}, "required": ["doc_id"]}},
     {"type": "function", "name": "search_pages",
      "description": "Search library pages by words (part names, fault codes, symptoms, page-topic or picture-label words). "
-                    "Optional doc_ids, brand and unit_type narrow the pages searched. Hits come back ordered by how well "
+                    "Optional doc_ids, brand and unit_type narrow the pages searched; a narrowed search says how many of "
+                    "that unit type's documents it covered (scope); a miss inside a few doc_ids is not a library miss, so search by "
+                    "unit_type with no doc_ids before saying a procedure, diagram, chart or spec is not in the library. Hits come back ordered by how well "
                     "the page matches the words, each with its own doc_id, title, brand, printed page, sheet, labels, "
                     "page note and a short snippet.",
      "parameters": {"type": "object", "properties": {
@@ -99,6 +101,16 @@ FUNCTION_NAMES = tuple(t["name"] for t in FUNCTION_SPECS)
 
 
 # ---------------------------------------------------------------- helpers
+def _family():
+    """The reviewed maker family list (pagefinder/maker_family.tsv); empty (and tagged) if it cannot be read."""
+    try:
+        from pagefinder import maker_family
+        return maker_family.load()
+    except Exception as e:
+        gd_errors.fallback("maker_family", "the maker family list was not read; makers match on brand fields only", exc=e)
+        return {}
+
+
 def _phrase(text):
     return " ".join(re.findall(r"[a-z0-9]+", (text or "").lower()))
 
@@ -237,15 +249,34 @@ class LibraryTools:
             card["matched"] = why
         return card
 
-    def _brand_ok(self, d, brand):
+    def _brand_how(self, d, brand):
+        """How a doc answers to the maker the tech / Grok named: 'brand' (its brand field, an also_brand or the maker
+        family list, pagefinder/maker_family.tsv), 'product line', 'title' (the name is a whole word in its title,
+        product line or alt titles), or '' (it does not).
+        v4.20.15 (Chase t1806u, test15): the maker was a hard filter on the brand field only, so "Schwintek" never
+        reached L6, the In-Wall service manual filed under Lippert."""
         b = _phrase(brand)
         if not b:
-            return True
+            return "brand"
         names = {_phrase(d.get("brand"))} | {_phrase(x) for x in (d.get("also_brands_l") or ())}
         if b in names or b.replace(" ", "") in {n.replace(" ", "") for n in names}:
-            return True
+            return "brand"
         pl = _phrase(d.get("product_line"))
-        return bool(pl) and (pl == b)
+        if pl and pl == b:
+            return "product line"
+        if len(b.replace(" ", "")) >= 4 and b not in _family().get("no_title_match", ()):
+            # title / product line / alt titles only: the app's keyword lists are loose (L413 Valid TrueLine lists "Lippert")
+            txt = " " + _phrase(self._name_text(d)) + " "
+            if f" {b} " in txt:
+                return "title"
+        return ""
+
+    def _name_text(self, d):
+        from pagefinder import maker_family
+        return maker_family.doc_name_text(d)
+
+    def _brand_ok(self, d, brand):
+        return bool(self._brand_how(d, brand))
 
     def _unit_ok(self, d, unit_type):
         # Spaces, dashes, case and a plural s are ignored, as _brand_ok does for brands (Chase 2026-11-27, test3: Grok sent
@@ -289,6 +320,10 @@ class LibraryTools:
         # the model / words across what is left (Chase 2026-11-27, test3: an empty result read as "the library has nothing").
         if not cand and unit_type:
             cand = self._docs(brand=brand)
+            if brand:
+                # v4.20.15: across unit types only the maker's own documents (brand field / family), never another
+                # maker's manual filed for it (L399, the Lippert ABS manual "for Brinkley", has also_brand Brinkley)
+                cand = [d for d in cand if _phrase(d.get("brand")) == _phrase(brand)] or cand
             widened = f"no document has unit type {unit_type!r}" + ("; listed by maker and words instead" if brand else "; listed by words instead")
         if not cand and brand:
             cand = self._docs()
@@ -305,8 +340,9 @@ class LibraryTools:
                     gd_errors.fallback("model_score", "a document's model match was scored 0", exc=e, doc_id=d.get("doc_id"))
                     ms[d["doc_id"]] = (0, 0)
         ws = {}
-        if words:
-            q = self.s.query_terms(words)
+        rel_text = words or model   # v4.20.15: ties are broken by how well the doc matches, never by doc number alone
+        if rel_text:
+            q = self.s.query_terms(rel_text)
             lab = self._labels()
             a = self.s.bm25(q, [(d["doc_id"], lab[d["doc_id"]][0], lab[d["doc_id"]][1]) for d in cand])
             dtf = self.lib.doc_tf()
@@ -318,7 +354,23 @@ class LibraryTools:
             cand = hit or cand
         if words and not model:
             cand = [d for d in cand if ws.get(d["doc_id"], 0) > 0] or cand
-        cand.sort(key=lambda d: (-ms.get(d["doc_id"], (0, 0))[0], -ms.get(d["doc_id"], (0, 0))[1], -ws.get(d["doc_id"], 0), d["doc_id"]))
+        # v4.20.15 (Chase t1806u, test15): model tag first, then a product line the tech named ("In-Wall"), then title
+        # words, then diagnosis / service manuals ahead of parts, owner's and spec sheets, then relevance.
+        qmw = self.s.mwords(model) if model else set()
+
+        generic = self._unit_words()
+
+        def line_hit(d):
+            # only a real product line counts ("In-Wall", "Level Up"): a product_line field that only repeats the maker
+            # ("Girard", "Power Gear") or the unit type ("Leveling", "Awning") is not a line the tech named
+            pl = self.s.mwords(d.get("product_line") or "") - self.s.mwords(d.get("brand") or "") - generic
+            if brand:
+                pl -= self.s.mwords(brand)
+            return 1 if pl and qmw and pl <= qmw else 0
+
+        diag = lambda d: 1 if (d.get("doc_type") or "") in self.s.DIAG_KINDS else 0
+        cand.sort(key=lambda d: (-ms.get(d["doc_id"], (0, 0))[0], -line_hit(d), -ms.get(d["doc_id"], (0, 0))[1], -diag(d),
+                                 -ws.get(d["doc_id"], 0), d["doc_id"]))
 
         def why(d):
             bits = []
@@ -329,9 +381,14 @@ class LibraryTools:
                 bits.append("model printed in the page text")
             elif t:
                 bits.append("model tag shares the model's start")
+            if line_hit(d):
+                bits.append("product line named")
             if tw:
                 bits.append(f"{tw} model word(s) in the title")
-            if ws.get(d["doc_id"]):
+            how = self._brand_how(d, brand) if brand else ""
+            if how and how != "brand":
+                bits.append(f"maker named in the {how}")
+            if words and ws.get(d["doc_id"]):
                 bits.append(f"words {ws[d['doc_id']]:.2f}")
             return "; ".join(bits)
         out = {"documents": [self._doc_card(d, why(d)) for d in cand[:limit]], "total": len(cand),
@@ -396,7 +453,35 @@ class LibraryTools:
             if note:
                 h["page_note"] = note
             hits.append(h)
-        return {"hits": hits, "matching_pages": len(ranked), "pages_searched": len(pages), "documents_searched": len(docs)}
+        out = {"hits": hits, "matching_pages": len(ranked), "pages_searched": len(pages), "documents_searched": len(docs)}
+        scope = self._scope_note(docs, doc_ids, brand, unit_type)
+        if scope:
+            out["scope"] = scope
+        return out
+
+    def _unit_words(self):
+        """Words that only name a unit type (every unit_type in the library, singular and plural, plus 'system')."""
+        if getattr(self, "_unit_words_c", None) is None:
+            out = {"system", "systems", "unit", "units"}
+            for ut in {d.get("unit_type") or "" for d in self.lib.docs.values()} | {d.get("product_line") or "" for d in self.lib.docs.values() if (d.get("product_line") or "").lower() in {(x.get("unit_type") or "").lower().rstrip("s") for x in self.lib.docs.values()}}:
+                for w in re.findall(r"[a-z]+", ut.lower()):
+                    out |= self.s.mwords(w) | self.s.mwords(w.rstrip("s")) | self.s.mwords(w + "s")
+            self._unit_words_c = out
+        return self._unit_words_c
+
+    def _scope_note(self, docs, doc_ids, brand, unit_type):
+        """v4.20.15 (Chase t1806u, test15 turn 5): a search held to a few doc_ids or one maker says, in plain words, how
+        much of that unit type it covered, so a miss there is never read as "the library has nothing"."""
+        if not doc_ids and not brand:
+            return ""
+        uts = [unit_type] if unit_type else (sorted({d.get("unit_type") or "" for d in docs} - {""}))
+        if len(uts) != 1:
+            return f"searched {len(docs)} of {len(self.lib.docs)} library documents"
+        total = len(self._docs(unit_type=uts[0]))
+        if total <= len(docs):
+            return ""
+        return (f"searched {len(docs)} of the {total} {uts[0]} documents in the library; the others were not searched "
+                f"(search_pages with unit_type {uts[0]!r} and no doc_ids" + (" or maker" if brand else "") + " covers them all)")
 
     def _page_note(self, d, p):
         try:

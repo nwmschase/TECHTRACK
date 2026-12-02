@@ -1,0 +1,35 @@
+# Maker families (v4.20.15, Chase t1806u). Reviewed data, read by pagefinder/maker_family.py.
+# A tech or a plate may name the parent company or the brand on the product; both must reach the same manuals.
+#
+# kind	name	maker	unless	evidence
+# brand  : docs filed under `name` also answer to `maker` (the owner). Parent docs whose own title, product line or
+#          alt titles name `name` also answer to `name`.
+# line   : a product line that is sold under `maker` without the title saying so (docs whose title / product line names
+#          the line also answer to `maker`), unless the title / product line also names `unless`.
+# Everchill and Greystone answer to Lippert only, not to Furrion: a Furrion fridge search must not list Everchill pages
+#   ahead of Furrion's own manual (brand-lock test F27, tests/test_grok_search_2026_10_24.py).
+# no_title_match : a maker name that is also a common word in titles (never matched from a title, only from the brand field).
+brand	Schwintek	Lippert		lci-support-doc flat-rate chart CCD-0003872 lists "Schwintek In-Wall Slide-Out System" under Lippert; library L6 title "Lippert In-Wall Schwintek"
+brand	Power Gear	Lippert		investors.lci1.com 2014-06-16: Lippert acquired the Power Gear and Kwikee RV business (Actuant); Phase A note 2026-10-21 (Chase)
+brand	Kwikee	Lippert		investors.lci1.com 2014-06-16 (same deal as Power Gear); Phase A note 2026-10-21 (Chase)
+brand	Furrion	Lippert		lippert.com/brands (RVing & Camping Brands: Furrion); LCII 10-K 2025 (Furrion acquired 2021)
+brand	Girard	Lippert		lippert.com/brands (Girard)
+brand	HappiJac	Lippert		lippert.com/brands (HappiJac)
+brand	Curt	Lippert		lippert.com/brands (Towing Brands: CURT); LCII 10-K 2025 (CURT Manufacturing LLC subsidiary)
+brand	Trans-Air	Lippert		lippert.com/brands (Other Brands: Trans/Air)
+brand	Solera	Lippert		lippert.com/brands (Solera)
+brand	SureShade	Lippert		lippert.com/brands (Boating Brands: SureShade)
+brand	Taylor Made	Lippert		lippert.com/brands (Boating Brands: Taylor Made)
+brand	Everchill	Lippert		investors.lci1.com 2022-11-14: Furrion (Lippert) acquired Way Interglobal and its Everchill and Greystone brands
+brand	Greystone	Lippert		investors.lci1.com 2022-11-14 (Way Interglobal: Everchill and Greystone brands)
+brand	Metallarte	Lippert		investors.lci1.com 2017-07-03: Lippert acquired Metallarte S.r.l.; lipperteurope.com/history: rebranded Lippert 2021
+line	In-Wall	Schwintek	SlimRack	flat-rate chart CCD-0003872: "Schwintek In-Wall Slide-Out System" (Power Gear SlimRack is a separate in-wall line)
+line	SlimRack	Power Gear		flat-rate chart CCD-0003872: "Power Gear Slimrack Electric In-Wall Slide"
+line	Level Best	Kwikee		flat-rate chart CCD-0003872: "Power Gear Level Best (KWIKEE)"
+no_title_match	Valid			"valid" is a common word in titles (Valid Manufacturing is matched from the brand field only)
+no_title_match	REV			"Rev." is a revision mark in titles
+brand	Coleman-Mach	Airxcel		airxcel.com/brands (Coleman-Mach); THOR 2021-09-01 release lists Coleman-Mach, Suburban, MAXXAIR as Airxcel brands
+brand	Suburban	Airxcel		airxcel.com/brands (Suburban)
+brand	MaxxAir	Airxcel		airxcel.com/brands (Maxxair)
+brand	BAL	Norco		Phase A brand family 2026-10-21 (Chase): BAL is a Norco Industries brand
+brand	Atwood	Dometic		Phase A 2026-10-21: Atwood RV water heaters are sold and serviced under Dometic (dometic.com hosts the Atwood manuals)

@@ -19,7 +19,7 @@ import re
 import threading
 
 # rv_techtrack reloads this file when the stamp is not the app version.
-MODULE_REVISION = "v4.20.14"
+MODULE_REVISION = "v4.20.15"
 
 # Guided Diagnostics ask turns: no token cap. The main GD answer uses medium reasoning (Chase 2026-12-01 t1789u).
 # Story and plate reads go through complete_chat and stay on the provider default (not set).
